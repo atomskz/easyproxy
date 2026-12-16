@@ -6,9 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/atomskz/easyproxy/releases/download/v0.1.0/easyproxy-0.1.0-windows-x64.zip"><strong>Download for Windows x64 · v0.1.0</strong></a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/atomskz/easyproxy/releases/latest">Latest release</a>
+  <a href="https://github.com/atomskz/easyproxy/releases/latest"><strong>Download for Windows x64</strong></a>
   &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a>
   &nbsp; · &nbsp;
@@ -28,7 +26,7 @@ easyproxy is a Rust desktop app for **Windows 11 x64**. It routes traffic throug
 
 This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP CONNECT](#proxy-settings).
 
-1. Download the Windows x64 ZIP from the [latest release](https://github.com/atomskz/easyproxy/releases/latest). Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
+1. Open the [latest release](https://github.com/atomskz/easyproxy/releases/latest) and download the Windows x64 ZIP under **Assets**. Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
 2. Open `bin\easyproxy-gui.exe`. The interface starts in Russian. Click the gear in the top right and select **English** in the first row.
 3. Under **Local proxy**, select **SOCKS5** and enter your server's port. Use **Login** if it requires credentials, then click **Check**.
 4. Choose **Applications → Add → By process name**, enter `Discord.exe` and click **Save**. Leave Chrome off the list or disable its rule.
