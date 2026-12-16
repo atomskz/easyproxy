@@ -1,0 +1,446 @@
+//! Match only the opening SYN. A selected connection never sends its original
+//! segments to the network. The local proxy connection is excluded by loopback.
+mod stack;
+use super::route::{self, Rules};
+use super::{
+    Address, Api, Handle, identity,
+    packet_io::{Listener, SNIFF, open},
+};
+use crate::{
+    flow::Flow,
+    tunnel::{self, Mode},
+};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket};
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const MAX_ACTIVE: usize = 64;
+const MAX_TRACKED: usize = 16384;
+const RETAIN: Duration = Duration::from_secs(120);
+
+pub(crate) fn parse(raw: &[u8]) -> Option<(Flow, TcpPacket<&[u8]>)> {
+    let (src, dst, data): (IpAddr, IpAddr, _) = match raw.first()? >> 4 {
+        4 => {
+            let p = Ipv4Packet::new_checked(raw).ok()?;
+            if p.more_frags() || p.frag_offset() != 0 || p.next_header() != IpProtocol::Tcp {
+                return None;
+            }
+            (p.src_addr().into(), p.dst_addr().into(), p.payload())
+        }
+        6 => {
+            let p = Ipv6Packet::new_checked(raw).ok()?;
+            if p.next_header() != IpProtocol::Tcp {
+                return None;
+            }
+            (p.src_addr().into(), p.dst_addr().into(), p.payload())
+        }
+        _ => return None,
+    };
+    let tcp = TcpPacket::new_checked(data).ok()?;
+    Some((
+        Flow {
+            local: SocketAddr::new(src, tcp.src_port()),
+            remote: SocketAddr::new(dst, tcp.dst_port()),
+        },
+        tcp,
+    ))
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub direct: AtomicU64,
+    pub selected: AtomicU64,
+    pub tunnels: AtomicU64,
+    pub unknown: AtomicU64,
+    pub errors: AtomicU64,
+    pub refused: AtomicU64,
+    first: Mutex<Option<String>>,
+}
+impl Stats {
+    pub(super) fn health(&self) -> (u64, u64) {
+        (self.unknown.load(Relaxed), self.errors.load(Relaxed))
+    }
+    fn error(&self, msg: impl ToString) {
+        self.errors.fetch_add(1, Relaxed);
+        self.first
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| msg.to_string());
+    }
+    pub fn clean(&self) -> bool {
+        self.errors.load(Relaxed) == 0 && self.unknown.load(Relaxed) == 0
+    }
+    pub fn summary(&self) -> String {
+        let n = |c: &AtomicU64| c.load(Relaxed);
+        let mut line = format!(
+            "direct={} selected={} connected={} unknown={} refused={} errors={}",
+            n(&self.direct),
+            n(&self.selected),
+            n(&self.tunnels),
+            n(&self.unknown),
+            n(&self.refused),
+            n(&self.errors)
+        );
+        if let Some(first) = &*self.first.lock().unwrap() {
+            line.push_str(&format!(" first_error={first}"));
+        }
+        line
+    }
+}
+
+// Only installed for explicitly reserved test ports. The witness opens a
+// separate read-only handle below the router's priority on each observed leg.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Leg {
+    Direct,
+    ToApp,
+    ToProxy,
+    FromProxy,
+}
+pub type Audit = Arc<dyn Fn(Leg, u16, &[u8]) + Send + Sync>;
+
+struct Context {
+    handle: Arc<Handle>,
+    rules: Arc<Rules>,
+    stats: Arc<Stats>,
+    stop: AtomicBool,
+    audit: Option<Audit>,
+}
+impl Context {
+    fn witness(&self, socket: SocketAddr, flow: Flow) -> io::Result<Option<Listener>> {
+        let Some(audit) = self.audit.clone() else {
+            return Ok(None);
+        };
+        let proxy = self.rules.server;
+        let (a, b) = (socket.port(), proxy.port());
+        let filter = format!(
+            "loopback and tcp and ((tcp.SrcPort == {a} and tcp.DstPort == {b}) or (tcp.SrcPort == {b} and tcp.DstPort == {a}))"
+        );
+        Listener::start(
+            open(&self.handle.api, &filter, 0, -500, SNIFF)?,
+            true,
+            move |_, bytes| {
+                if let Some((f, _)) = parse(bytes) {
+                    if f.local == socket && f.remote == proxy {
+                        audit(Leg::ToProxy, flow.local.port(), bytes);
+                    }
+                    if f.local == proxy && f.remote == socket {
+                        audit(Leg::FromProxy, flow.local.port(), bytes);
+                    }
+                }
+            },
+        )
+        .map(Some)
+    }
+
+    fn session(
+        &self,
+        flow: Flow,
+        first: Vec<u8>,
+        addr: Address,
+        rx: mpsc::Receiver<Vec<u8>>,
+        grant: Arc<route::Grant>,
+    ) -> io::Result<()> {
+        let mut stack = stack::Stack::new(flow, first);
+        let inbound = Address {
+            endpoint: addr.endpoint,
+            flags: addr.flags & (1 << 20),
+            ..Default::default()
+        };
+        let mut deliver = |reply: &[u8]| self.handle.forward(&inbound, reply);
+        if self.stop.load(Relaxed) || !grant.valid() {
+            return stack.abort(&mut deliver);
+        }
+        let run = || -> io::Result<()> {
+            identity::check_target(&self.rules)?;
+            let mut socket = tunnel::dial(self.rules.server)?;
+            let _witness = self.witness(socket.local_addr()?, flow)?;
+            let prefix = tunnel::establish_with(
+                &mut socket,
+                self.rules.mode,
+                flow.remote,
+                self.rules.auth.as_ref(),
+            )
+            .inspect_err(|e| {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
+                ) {
+                    self.stats.refused.fetch_add(1, Relaxed);
+                }
+            })?;
+            if self.stop.load(Relaxed) || !grant.valid() {
+                return stack.abort(&mut deliver);
+            }
+            self.stats.tunnels.fetch_add(1, Relaxed);
+            stack.relay(socket, prefix, rx, &self.stop, &grant, &mut deliver)
+        };
+        if let Err(e) = run() {
+            stack.abort(&mut deliver)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+struct Entry {
+    seq: i32,
+    tx: Option<SyncSender<Vec<u8>>>,
+    closed: Arc<std::sync::OnceLock<Instant>>,
+}
+struct Router {
+    ctx: Arc<Context>,
+    selected: HashMap<Flow, Entry>,
+    direct: HashMap<Flow, (i32, Instant)>,
+    workers: Vec<JoinHandle<()>>,
+    cleaned: Instant,
+}
+impl Router {
+    fn route(&mut self, addr: Address, bytes: &[u8]) -> io::Result<()> {
+        let direct = || self.ctx.handle.forward(&addr, bytes);
+        if !self.ctx.rules.active() {
+            return direct();
+        }
+        let Some((flow, tcp)) = parse(bytes) else {
+            return direct();
+        };
+        if !flow.eligible() {
+            return direct();
+        }
+        let syn = tcp.syn() && !tcp.ack() && !tcp.rst();
+        let seq = tcp.seq_number().0;
+        if self.cleaned.elapsed() > Duration::from_secs(1) {
+            self.selected.retain(|_, entry| {
+                if let Some(t) = entry.closed.get() {
+                    // Release the queue but retain the decision for delayed segments.
+                    entry.tx = None;
+                    t.elapsed() < RETAIN
+                } else {
+                    true
+                }
+            });
+            self.direct.retain(|_, (_, t)| t.elapsed() < RETAIN);
+            self.cleaned = Instant::now();
+        }
+        if let Some(entry) = self.selected.get_mut(&flow) {
+            if !syn || seq == entry.seq {
+                if let Some(tx) = &entry.tx {
+                    match tx.try_send(bytes.to_vec()) {
+                        Ok(()) => return Ok(()),
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            return Err(io::Error::other("TCP input queue full"));
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            entry.closed.get_or_init(Instant::now);
+                            entry.tx = None;
+                        }
+                    }
+                }
+                if syn {
+                    self.reject(flow, addr, bytes)?;
+                }
+                return Ok(());
+            }
+            self.selected.remove(&flow);
+        }
+        if !syn || self.direct.get(&flow).is_some_and(|(s, _)| *s == seq) {
+            return direct();
+        }
+        self.direct.remove(&flow);
+        let counters = &self.ctx.stats;
+        let grant = match identity::tcp_target(flow, &self.ctx.rules) {
+            Ok(Some(grant)) => grant,
+            other => {
+                if let Err(e) = other {
+                    counters.unknown.fetch_add(1, Relaxed);
+                    counters
+                        .first
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| e.to_string());
+                } else {
+                    counters.direct.fetch_add(1, Relaxed);
+                }
+                if self.direct.len() < MAX_TRACKED {
+                    self.direct.insert(flow, (seq, Instant::now()));
+                }
+                return direct();
+            }
+        };
+        counters.selected.fetch_add(1, Relaxed);
+        self.workers.retain(|w| !w.is_finished());
+        if self.workers.len() >= MAX_ACTIVE || self.selected.len() >= MAX_TRACKED {
+            self.reject(flow, addr, bytes)?;
+            return Err(io::Error::other("TCP worker limit reached"));
+        }
+        let (tx, rx) = mpsc::sync_channel(128);
+        let ctx = self.ctx.clone();
+        let first = bytes.to_vec();
+        let closed = Arc::new(std::sync::OnceLock::new());
+        let finished = closed.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            if let Err(e) = ctx.session(flow, first, addr, rx, grant) {
+                ctx.stats.error(e);
+            }
+            finished.get_or_init(Instant::now);
+        })?;
+        self.workers.push(worker);
+        self.selected.insert(
+            flow,
+            Entry {
+                seq,
+                tx: Some(tx),
+                closed,
+            },
+        );
+        Ok(())
+    }
+    fn reject(&self, flow: Flow, addr: Address, bytes: &[u8]) -> io::Result<()> {
+        let inbound = Address {
+            endpoint: addr.endpoint,
+            flags: addr.flags & (1 << 20),
+            ..Default::default()
+        };
+        stack::Stack::new(flow, bytes.to_vec())
+            .abort(&mut |reply| self.ctx.handle.forward(&inbound, reply))
+    }
+}
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.ctx.stop.store(true, Relaxed);
+        self.selected.clear();
+        for w in self.workers.drain(..) {
+            if w.join().is_err() {
+                self.ctx.stats.error("TCP worker stopped unexpectedly");
+            }
+        }
+    }
+}
+
+pub struct Relay {
+    context: Arc<Context>,
+    packets: Listener,
+    observer: Option<Listener>,
+}
+impl Relay {
+    pub fn start(
+        target: PathBuf,
+        mode: Mode,
+        server: SocketAddr,
+        test: Option<(&[u16], SocketAddr, Audit)>,
+    ) -> io::Result<Self> {
+        let rules = Rules::new(vec![target], mode, server)?;
+        let relay = Self::prepare(rules.clone(), test)?;
+        rules.activate();
+        Ok(relay)
+    }
+    pub(super) fn prepare(
+        rules: Arc<Rules>,
+        test: Option<(&[u16], SocketAddr, Audit)>,
+    ) -> io::Result<Self> {
+        identity::check_target(&rules)?;
+        let api = Api::load()?;
+        let mut filter = "outbound and !loopback and tcp".to_owned();
+        let mut observer = None;
+        if let Some((ports, dest, record)) = &test {
+            let restrict = |name: &str| {
+                ports
+                    .iter()
+                    .map(|port| format!("tcp.{name}Port == {port}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            };
+            filter.push_str(&format!(
+                " and ip.DstAddr == {} and tcp.DstPort == {} and ({})",
+                dest.ip(),
+                dest.port(),
+                restrict("Src")
+            ));
+            let watch = format!(
+                "({filter}) or (inbound and tcp and ip.SrcAddr == {} and tcp.SrcPort == {} and ({}))",
+                dest.ip(),
+                dest.port(),
+                restrict("Dst")
+            );
+            let record = record.clone();
+            observer = Some(Listener::start(
+                open(&api, &watch, 0, -500, SNIFF)?,
+                true,
+                move |a, p| {
+                    if let Some((f, _)) = parse(p) {
+                        if a.flags & (1 << 17) != 0 {
+                            record(Leg::Direct, f.local.port(), p);
+                        } else {
+                            record(Leg::ToApp, f.remote.port(), p);
+                        }
+                    }
+                },
+            )?);
+        }
+        let context = Arc::new(Context {
+            handle: open(&api, &filter, 0, 500, 0)?,
+            rules,
+            stats: Arc::default(),
+            stop: AtomicBool::new(false),
+            audit: test.map(|(_, _, a)| a),
+        });
+        let mut router = Router {
+            ctx: context.clone(),
+            selected: HashMap::new(),
+            direct: HashMap::new(),
+            workers: Vec::new(),
+            cleaned: Instant::now(),
+        };
+        let packets = Listener::start(context.handle.clone(), true, move |a, b| {
+            if let Err(e) = router.route(a, b) {
+                router.ctx.stats.error(e);
+            }
+        })?;
+        Ok(Self {
+            context,
+            packets,
+            observer,
+        })
+    }
+    pub(super) fn stats(&self) -> &Stats {
+        &self.context.stats
+    }
+    pub(super) fn running(&self) -> bool {
+        self.packets.running()
+    }
+    pub(super) fn stop(&mut self) -> io::Result<()> {
+        self.context.stop.store(true, Relaxed);
+        self.packets.stop()
+    }
+    pub fn finish(mut self) -> io::Result<Arc<Stats>> {
+        self.stop()?;
+        self.packets.finish()?;
+        if let Some(observer) = &mut self.observer {
+            observer.finish()?;
+        }
+        Ok(self.context.stats.clone())
+    }
+    pub fn run_for(self, duration: Duration) -> io::Result<Arc<Stats>> {
+        if !route::wait(duration, || self.running()) {
+            self.finish()?;
+            return Err(io::Error::other("TCP receiver exited early"));
+        }
+        self.finish()
+    }
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.context.stop.store(true, Relaxed);
+    }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "easyproxy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "easyproxy"
+
+[[bin]]
+name = "easyproxy-gui"
+path = "src/gui/main.rs"
+
+[[test]]
+name = "gui-session"
+path = "tests/gui-session.rs"
+harness = false
+
+[dependencies]
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22.1"
+raw-window-handle = "0.6"
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "=0.15.4", default-features = false }
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+sha2 = "0.10.9"
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+socket2 = "0.6.5"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Services",
+    "Win32_System_Com",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Allow the interactive tray test to run eframe on the Rust test thread.
+winit = { version = "0.30", default-features = false }
+
+[profile.service]
+inherits = "release"

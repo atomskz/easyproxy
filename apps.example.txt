@@ -1,0 +1,4 @@
+# Enter one executable name or absolute path per line, without quotes.
+# Lines starting with # are ignored.
+C:\Program Files\Google\Chrome\Application\chrome.exe
+# Discord.exe
