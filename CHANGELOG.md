@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.1] - 2026-12-17
+
+### Changed
+
+- New profiles start in English. Existing profiles keep their saved language.
+- Dialogs now fade out with the background when closed. A top-right **×** replaces the **Close** button.
+- The **Application** dialog shows rule details and traffic counters, with **Remove from list** in the bottom-right corner. To change a name, path or matching method, remove the rule and add it again.
+
+### Fixed
+
+- Vertically centered placeholders, typed text and cursors in the process search, executable name, username and password fields. All four fields now use the same horizontal padding.
+- Removed the duplicate filename from the details of rules that match by process name.
+- The startup message for unreadable settings now uses the default interface language.
+
+### Documentation and tests
+
+- Added a README with light and dark screenshots, setup instructions, a proxy comparison, routing limits, Windows startup options and build instructions. The download link always opens the latest release.
+- Added regression tests for language preferences, dialog dismissal, removing the last application and text field alignment.
+
 ## [0.1.0] - 2026-12-17
 
 First release of easyproxy for Windows 11 x64. Choose which applications use a local proxy while other applications keep their normal route.
@@ -21,4 +40,5 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.1.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.1
 [0.1.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.0
