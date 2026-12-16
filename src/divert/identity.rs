@@ -223,6 +223,9 @@ pub(super) fn tcp_target(flow: Flow, selected: &Rules) -> Result<Option<Arc<Gran
 }
 
 pub(super) fn check_target(rules: &Rules) -> io::Result<()> {
+    if !rules.local_proxy {
+        return Ok(());
+    }
     let rows = table(rules.server, Table::TcpListeners)?;
     let [pid] = rows.as_slice() else {
         return Err(io::Error::other(

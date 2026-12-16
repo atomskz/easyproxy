@@ -1,5 +1,5 @@
 //! Match only the opening SYN. A selected connection never sends its original
-//! segments to the network. The local proxy connection is excluded by loopback.
+//! segments to the network. Process ownership excludes the relay's own sockets.
 mod stack;
 use super::route::{self, Rules};
 use super::{
@@ -350,6 +350,10 @@ impl Relay {
         test: Option<(&[u16], SocketAddr, Audit)>,
     ) -> io::Result<Self> {
         identity::check_target(&rules)?;
+        if !rules.local_proxy && rules.mode == Mode::Http {
+            // Fail before intercepting traffic if the remote TCP proxy is offline.
+            drop(tunnel::dial(rules.server)?);
+        }
         let api = Api::load()?;
         let mut filter = "outbound and !loopback and tcp".to_owned();
         let mut observer = None;

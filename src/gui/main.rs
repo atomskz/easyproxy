@@ -8,12 +8,14 @@ mod view;
 
 use config::{Config, Item};
 use easyproxy::divert::route::{Rules, Snapshot, is_name, matches_exe, overlap, same_exe};
+use easyproxy::proxy::Endpoint;
 use easyproxy::tunnel::Mode;
 use eframe::egui;
 use ipc::{Command, Controller, Event};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    net::SocketAddr,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{self, Receiver},
@@ -134,7 +136,7 @@ struct Window {
     state: State,
     connect: fn(Command, bool) -> Controller,
     worker: Option<Controller>,
-    waiting: Option<StartupWait>,
+    waiting: Option<ProxyWait>,
     usage: Usage,
     processes: Vec<PathBuf>,
     scan: Option<Receiver<std::io::Result<Vec<PathBuf>>>>,
@@ -215,11 +217,6 @@ impl Window {
         if startup {
             if matches!(window.service, Ok(ipc::service::State::Missing)) {
                 window.fail(ipc::service::REQUIRED);
-            } else if let Ok(server) = window.config.server()
-                && window.config.apps.iter().any(|a| a.enabled)
-            {
-                window.state = State::Waiting;
-                window.waiting = Some(wait_for_proxy(server, Duration::from_secs(30)));
             } else {
                 window.start(true);
             }
@@ -355,25 +352,43 @@ impl Window {
                 return;
             }
         };
-        let paths = self.config.enabled();
-        if paths.is_empty() {
+        if !self.config.apps.iter().any(|app| app.enabled) {
             self.fail("Сначала выберите приложение");
             return;
         }
+        if self.save_at.is_some() {
+            self.save();
+        }
+        if let Endpoint::Ip(ip) = server
+            && !require_service
+        {
+            self.start_resolved(ip, false);
+        } else {
+            self.notice = None;
+            self.state = State::Waiting;
+            let timeout = require_service.then_some(Duration::from_secs(30));
+            self.waiting = Some(wait_for_proxy(server, timeout));
+        }
+    }
+    fn start_resolved(&mut self, server: SocketAddr, require_service: bool) {
+        self.state = State::Idle;
+        let paths = self.config.enabled();
         let mode = self.config.mode;
         if let Err(e) = Rules::new(paths.clone(), mode, server) {
             self.fail(e);
             return;
         }
+        let login = match self.config.session_login(server) {
+            Ok(login) => login,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         self.notice = None;
-        // A tray start reuses the saved profile. Only an in-progress port edit
-        // may still need to be flushed.
-        if self.save_at.is_some() {
-            self.save();
-        }
         self.state = State::Starting;
         self.worker = Some((self.connect)(
-            Command::Start(mode, server, paths, self.config.login().cloned()),
+            Command::Start(mode, server, paths, login),
             require_service,
         ));
     }
@@ -484,13 +499,20 @@ impl Window {
                 }
             }
         }
-        if let Some(result) = self.waiting.as_ref().map(|w| w.result.try_recv()) {
-            match result {
-                Ok(true) => {
+        if let Some(wait) = &self.waiting {
+            let require_service = wait.require_service;
+            match wait.result.try_recv() {
+                Ok(result) => {
                     self.waiting = None;
-                    self.start(true);
+                    match result {
+                        Ok(server) => self.start_resolved(server, require_service),
+                        Err(error) => {
+                            self.state = State::Idle;
+                            self.fail(error);
+                        }
+                    }
                 }
-                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     self.waiting = None;
                     self.state = State::Idle;
                     self.fail("Прокси недоступен.");
@@ -614,20 +636,28 @@ impl eframe::App for Window {
         }
     }
 }
-// The local proxy may itself be starting at sign-in. Wait for its port
-// before contacting the service. Dropping the receiver cancels the attempt.
-struct StartupWait {
-    result: Receiver<bool>,
+// Keep DNS and sign-in retries off the UI thread. Dropping the wait cancels
+// startup, even if a DNS lookup is still in progress.
+struct ProxyWait {
+    result: Receiver<Result<SocketAddr, String>>,
+    require_service: bool,
     _cancel_on_drop: mpsc::Sender<()>,
 }
-fn wait_for_proxy(server: std::net::SocketAddr, limit: Duration) -> StartupWait {
+fn wait_for_proxy(endpoint: Endpoint, timeout: Option<Duration>) -> ProxyWait {
     let (tx, rx) = mpsc::channel();
     let (guard, cancel) = mpsc::channel();
     thread::spawn(move || {
+        let Some(limit) = timeout else {
+            let _ = tx.send(endpoint.select().map_err(|e| e.to_string()));
+            return;
+        };
         let start = Instant::now();
         while start.elapsed() < limit {
-            if std::net::TcpStream::connect_timeout(&server, Duration::from_millis(400)).is_ok() {
-                let _ = tx.send(true);
+            let remaining = limit.saturating_sub(start.elapsed());
+            if let Ok(stream) = endpoint.connect(remaining.min(Duration::from_secs(5)))
+                && let Ok(server) = stream.peer_addr()
+            {
+                let _ = tx.send(Ok(server));
                 return;
             }
             if !matches!(
@@ -637,10 +667,11 @@ fn wait_for_proxy(server: std::net::SocketAddr, limit: Duration) -> StartupWait 
                 return;
             }
         }
-        let _ = tx.send(false);
+        let _ = tx.send(Err("Прокси недоступен.".into()));
     });
-    StartupWait {
+    ProxyWait {
         result: rx,
+        require_service: timeout.is_some(),
         _cancel_on_drop: guard,
     }
 }
@@ -767,13 +798,24 @@ mod tests {
     fn logon_wait_checks_only_the_provided_local_endpoint() -> std::io::Result<()> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        assert!(
-            wait_for_proxy(addr, Duration::from_secs(2))
-                .result
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
+        assert_eq!(
+            wait_for_proxy(
+                Endpoint::new("localhost", addr.port())?,
+                Some(Duration::from_secs(2))
+            )
+            .result
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap(),
+            addr
         );
-        assert!(!wait_for_proxy(addr, Duration::ZERO).result.recv().unwrap());
+        assert!(
+            wait_for_proxy(Endpoint::Ip(addr), Some(Duration::ZERO))
+                .result
+                .recv()
+                .unwrap()
+                .is_err()
+        );
         Ok(())
     }
 }

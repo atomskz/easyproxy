@@ -1,4 +1,4 @@
-//! CONNECT handshakes for a loopback proxy. Preserve read-ahead data.
+//! CONNECT handshakes for TCP proxies. Preserve read-ahead data.
 use crate::socks;
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -105,10 +105,15 @@ fn http_reply(mut r: impl Read) -> io::Result<()> {
 }
 
 pub fn dial(server: SocketAddr) -> io::Result<TcpStream> {
-    if !server.ip().is_loopback() || server.port() == 0 {
-        return Err(invalid("expected a local TCP proxy"));
-    }
-    let stream = TcpStream::connect_timeout(&server, TIMEOUT)?;
+    crate::proxy::validate(server)?;
+    prepare(TcpStream::connect_timeout(&server, TIMEOUT)?)
+}
+
+pub fn dial_endpoint(endpoint: &crate::proxy::Endpoint) -> io::Result<TcpStream> {
+    prepare(endpoint.connect(TIMEOUT)?)
+}
+
+fn prepare(stream: TcpStream) -> io::Result<TcpStream> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;

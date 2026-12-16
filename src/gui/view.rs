@@ -1,6 +1,7 @@
 use super::lang::{message, translator};
 use super::{Dialog, State, Window, system};
 use easyproxy::divert::route::{is_name, matches_exe};
+use easyproxy::proxy::Endpoint;
 use easyproxy::tunnel::Mode;
 use eframe::egui::{self, *};
 use std::{
@@ -350,7 +351,7 @@ impl Window {
             ui,
             38.,
             108.,
-            tr("Локальный прокси", "Local proxy"),
+            tr("Прокси-сервер", "Proxy server"),
             17.,
             p.text,
             true,
@@ -358,8 +359,8 @@ impl Window {
         let enabled = self.state == State::Idle && self.checking.is_none();
         let login = rect(w - 266., 92., 108., 32.);
         let auth = hit(ui, "auth", login, enabled).on_hover_text(tr(
-            "Логин и пароль для этого прокси",
-            "Credentials for this proxy",
+            "Логин и пароль для этого типа прокси, адреса и порта",
+            "Credentials for this proxy type, host and port",
         ));
         let saved = self.config.login().is_some();
         let col = if !enabled {
@@ -419,32 +420,32 @@ impl Window {
             col,
             14.,
         );
-        if b.on_hover_text(tr(
-            "Локальная проверка команд CONNECT и UDP ASSOCIATE",
-            "Test CONNECT and UDP ASSOCIATE locally",
-        ))
-        .clicked()
-            && enabled
-        {
+        let check_tip = tr(
+            "Проверка CONNECT через прокси. Для 127.0.0.1 и ::1 цель локальная, для других адресов — 1.1.1.1:443. Для SOCKS5 также проверяется UDP ASSOCIATE.",
+            "Test CONNECT through the proxy. The target is local for loopback proxies and 1.1.1.1:443 otherwise. SOCKS5 also tests UDP ASSOCIATE.",
+        );
+        if b.on_hover_text(check_tip).clicked() && enabled {
             self.check();
         }
-        let port_x = w - 122.;
+        let segment = 78.;
+        let host_x = 37. + 2. * segment + 18.;
+        let port_x = w - 112.;
         for (x, t) in [
             (38., tr("Тип", "Type")),
-            (250., tr("Адрес", "Address")),
+            (host_x, tr("Адрес", "Address")),
             (port_x, tr("Порт", "Port")),
         ] {
             text(ui, x, 136., t, 13., p.sub, false);
         }
         ui.painter()
-            .rect_filled(rect(37., 150., 200., 38.), 9, p.bg);
+            .rect_filled(rect(37., 150., 2. * segment + 6., 38.), 9, p.bg);
         let slide = ui.ctx().animate_bool_with_time(
             ui.id().with("protocol"),
             self.config.mode == Mode::Http,
             0.17,
         );
         ui.painter().rect(
-            rect(40. + 97. * slide, 153., 97., 32.),
+            rect(40. + segment * slide, 153., segment, 32.),
             7,
             p.paper,
             (1., p.line),
@@ -454,7 +455,7 @@ impl Window {
             .into_iter()
             .enumerate()
         {
-            let r = rect(40. + i as f32 * 97., 153., 97., 32.);
+            let r = rect(40. + i as f32 * segment, 153., segment, 32.);
             let active = self.config.mode == mode;
             let response = hit(ui, ("mode", i), r, enabled);
             middle(
@@ -474,81 +475,69 @@ impl Window {
                 self.save();
             }
         }
-        let addr = rect(249., 150., port_x - 262., 38.);
-        let a = hit(ui, "ip", addr, enabled);
-        ui.painter().rect(
-            addr,
-            8,
-            p.paper,
-            (
-                1.,
-                if a.hovered() && enabled {
-                    p.accent
-                } else {
-                    p.line
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        text(
-            ui,
-            addr.left() + 12.,
-            169.,
-            if self.config.ipv6 { "::1" } else { "127.0.0.1" },
-            15.,
-            p.text,
-            false,
-        );
-        let v = addr.right_center() - vec2(16., 0.);
-        ui.painter().add(Shape::line(
-            vec![v - vec2(4., 2.), v + vec2(0., 2.), v + vec2(4., -2.)],
-            Stroke::new(1.5_f32, p.sub),
-        ));
-        if enabled
-            && a.on_hover_text(tr(
-                "Сменить адрес между 127.0.0.1 и ::1",
-                "Switch between 127.0.0.1 and ::1",
-            ))
-            .clicked()
-        {
-            self.config.ipv6 = !self.config.ipv6;
-            self.notice = None;
-            self.save();
-        }
-        let port = rect(port_x, 150., 85., 38.);
-        let id = ui.id().with("port");
-        ui.painter().rect(
-            port,
-            8,
-            p.paper,
-            (
-                1.,
-                if ui.memory(|m| m.has_focus(id)) {
-                    p.accent
-                } else {
-                    p.line
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        if enabled {
-            let reply = ui.put(
-                port.shrink2(vec2(9., 6.)),
-                TextEdit::singleline(&mut self.config.port)
+        let mut field = |key: &str, area: Rect, input: TextEdit<'_>| {
+            let id = ui.id().with(key);
+            let focused = enabled && ui.memory(|m| m.has_focus(id));
+            ui.painter().rect(
+                area,
+                8,
+                p.paper,
+                (1., if focused { p.accent } else { p.line }),
+                StrokeKind::Inside,
+            );
+            ui.put(
+                area,
+                input
                     .id(id)
                     .frame(false)
-                    .char_limit(5)
+                    .interactive(enabled)
                     .font(FontId::proportional(15.))
-                    .text_color(p.text)
-                    .vertical_align(Align::Center),
-            );
-            if reply.changed() {
-                self.config.port.retain(|c| c.is_ascii_digit());
-                self.notice = None;
-                self.save_at = Some(Instant::now() + Duration::from_millis(450));
+                    .text_color(p.text),
+            )
+        };
+        let host = field(
+            "proxy-host",
+            rect(host_x, 150., port_x - host_x - 12., 38.),
+            text_input(&mut self.config.host)
+                .hint_text(tr("IP или имя хоста", "IP or hostname"))
+                .char_limit(260),
+        );
+        let host_changed = host.changed();
+        host.on_hover_text(tr(
+            "Введите IPv4, IPv6 или имя хоста без протокола. Можно вставить адрес с портом, например proxy.example.com:1080 или [::1]:10808. Для изменения остановите перенаправление.",
+            "Enter an IPv4 address, IPv6 address or hostname without a protocol. You can paste a host and port together, such as proxy.example.com:1080 or [::1]:10808. Stop routing to edit.",
+        ));
+        let port = field(
+            "port",
+            rect(port_x, 150., 75., 38.),
+            text_input(&mut self.config.port).char_limit(5),
+        )
+        .on_hover_text(tr(
+            "Порт прокси от 1 до 65535",
+            "Proxy port from 1 to 65535",
+        ));
+        if host_changed || port.changed() {
+            self.config.port.retain(|c| c.is_ascii_digit());
+            self.notice = None;
+            if self.config.host.contains(['@', '/', '\\']) {
+                self.config.host.clear();
+                self.fail("Enter a valid proxy IP address or hostname");
+            } else if host_changed
+                && ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Paste(value) if value == &self.config.host))
+                })
+                && let Ok(endpoint) = self.config.host.parse::<Endpoint>()
+            {
+                let (host, port) = match endpoint {
+                    Endpoint::Ip(ip) => (ip.ip().to_string(), ip.port()),
+                    Endpoint::Host(name, port) => (name, port),
+                };
+                self.config.host = host;
+                self.config.port = port.to_string();
             }
-        } else {
-            text(ui, port_x + 9., 169., &self.config.port, 15., p.text, false);
+            self.save_at = Some(Instant::now() + Duration::from_millis(450));
         }
     }
 }
@@ -947,7 +936,7 @@ impl ClosingPopup {
     }
 }
 
-fn dialog_input(value: &mut String) -> TextEdit<'_> {
+fn text_input(value: &mut String) -> TextEdit<'_> {
     TextEdit::singleline(value)
         .vertical_align(Align::Center)
         .margin(Margin::symmetric(10, 2))
@@ -1081,7 +1070,7 @@ impl Window {
             Dialog::Add => {
                 let input = ui.add_sized(
                     [408., 34.],
-                    dialog_input(&mut self.query)
+                    text_input(&mut self.query)
                         .hint_text(tr("Поиск по имени или пути…", "Search by name or path…")),
                 );
                 if self.focus_search {
@@ -1442,7 +1431,7 @@ impl Window {
         ));
         let edit = ui.add_sized(
             [408., 36.],
-            dialog_input(&mut self.query)
+            text_input(&mut self.query)
                 .hint_text("Discord.exe")
                 .char_limit(255),
         );
@@ -1524,7 +1513,7 @@ impl Window {
         ui.label(tr("Логин", "Username"));
         let username = ui.add_sized(
             [408., 34.],
-            dialog_input(&mut self.login.username)
+            text_input(&mut self.login.username)
                 .id(Id::new("login-name"))
                 .hint_text(tr("Введите логин", "Enter username"))
                 .char_limit(2048),
@@ -1532,7 +1521,7 @@ impl Window {
         ui.label(tr("Пароль", "Password"));
         let password = ui.add_sized(
             [408., 34.],
-            dialog_input(&mut self.login.password)
+            text_input(&mut self.login.password)
                 .id(Id::new("login-password"))
                 .hint_text(tr("Введите пароль", "Enter password"))
                 .char_limit(2048)
@@ -1541,7 +1530,10 @@ impl Window {
         if username.changed() || password.changed() {
             self.dialog_error = None;
         }
-        ui.colored_label(p.sub,tr("Данные шифруются Windows для вашего профиля и используются только для этого типа прокси, адреса и порта.","Windows encrypts credentials for your profile. They apply only to this proxy type, address and port."));
+        ui.colored_label(p.sub,tr("Windows шифрует сохранённые данные для вашего профиля. Они привязаны к типу прокси, адресу и порту.","Windows encrypts saved credentials for your profile. They apply only to this proxy type, host and port."));
+        if !matches!(&server, Endpoint::Ip(ip) if ip.ip().is_loopback()) {
+            ui.colored_label(p.warn, tr("Пароль передаётся прокси без шифрования. Используйте защищённую сеть или туннель.","The connection to the proxy does not encrypt your password. Use a protected network or tunnel."));
+        }
         ui.separator();
         let mut next = self.config.clone();
         ui.horizontal(|ui| {
@@ -1560,7 +1552,8 @@ impl Window {
             if !save && !remove {
                 return;
             }
-            next.logins.retain(|c| c.server != server || c.mode != mode);
+            let key = server.to_string();
+            next.logins.retain(|c| c.server != key || c.mode != mode);
             if save {
                 match super::ipc::vault::Locked::seal(&self.login, mode, server) {
                     Ok(locked) => next.logins.push(locked),

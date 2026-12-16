@@ -127,8 +127,8 @@ impl Handle {
     }
 }
 
-// Only enabled in the paired test. A second handle sees real SOCKS5 frames on
-// loopback, independently of the relay's bookkeeping.
+// Only enabled in the paired test. Observe the negotiated SOCKS5 relay
+// independently of the router's counters, including off-machine relays.
 fn relay_witness(
     api: &Arc<Api>,
     association: &Association,
@@ -137,8 +137,15 @@ fn relay_witness(
 ) -> io::Result<Listener> {
     let peer = association.relay()?;
     let local = association.local()?;
+    let address = if peer.ip().is_loopback() {
+        "loopback".to_owned()
+    } else {
+        let family = if peer.is_ipv4() { "ip" } else { "ipv6" };
+        let ip = peer.ip();
+        format!("({family}.SrcAddr == {ip} or {family}.DstAddr == {ip})")
+    };
     let filter = format!(
-        "loopback and udp and ((udp.SrcPort == {} and udp.DstPort == {}) or (udp.SrcPort == {} and udp.DstPort == {}))",
+        "{address} and udp and ((udp.SrcPort == {} and udp.DstPort == {}) or (udp.SrcPort == {} and udp.DstPort == {}))",
         local.port(),
         peer.port(),
         peer.port(),

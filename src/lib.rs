@@ -5,6 +5,7 @@ pub mod divert;
 #[cfg(windows)]
 pub mod flow;
 pub mod probe;
+pub mod proxy;
 pub mod socks;
 #[cfg(windows)]
 pub mod split;

@@ -3,7 +3,7 @@ use super::{identity, tcp, udp};
 use crate::tunnel::Mode;
 use std::{
     fs, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{SocketAddr, UdpSocket},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
@@ -97,6 +97,7 @@ pub struct Rules {
     pub(super) epoch: AtomicU64,
     pub mode: Mode,
     pub server: SocketAddr,
+    pub(super) local_proxy: bool,
     pub(super) auth: Option<crate::socks::Credentials>,
     active: AtomicBool,
     pub(super) client: Option<Arc<super::account::Client>>,
@@ -111,14 +112,11 @@ impl Rules {
         server: SocketAddr,
         auth: Option<crate::socks::Credentials>,
     ) -> io::Result<Arc<Self>> {
-        if server.port() == 0
-            || (server.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
-                && server.ip() != IpAddr::V6(Ipv6Addr::LOCALHOST))
-        {
-            return Err(io::Error::other(
-                "expected 127.0.0.1 or [::1] with a nonzero port",
-            ));
-        }
+        crate::proxy::validate(server)?;
+        // A proxy on this PC may also listen on its LAN address. Check once
+        // per ruleset, without sending any packets or binding the proxy port.
+        let local_proxy =
+            server.ip().is_loopback() || UdpSocket::bind(SocketAddr::new(server.ip(), 0)).is_ok();
         let mut apps = Vec::<PathBuf>::new();
         let own = std::env::current_exe()?;
         for path in paths {
@@ -155,6 +153,7 @@ impl Rules {
             epoch: AtomicU64::new(0),
             mode,
             server,
+            local_proxy,
             auth,
             active: AtomicBool::new(false),
             client: None,
@@ -278,8 +277,8 @@ impl Options {
         }
         let server = server
             .unwrap_or(mode.default_server())
-            .parse()
-            .map_err(io::Error::other)?;
+            .parse::<crate::proxy::Endpoint>()?
+            .select()?;
         Ok(Self {
             rules: Rules::new(apps, mode, server)?,
             duration: Duration::from_secs(seconds),
@@ -499,14 +498,16 @@ mod tests {
         assert!(Rules::new(vec![system.clone(), app], Mode::Socks5, server).is_err());
         assert!(Rules::new(vec![std::env::current_exe()?], Mode::Socks5, server).is_err());
         assert!(Rules::new(vec![], Mode::Socks5, server).is_err());
-        assert!(
-            Rules::new(
-                vec![system.clone()],
-                Mode::Socks5,
-                "192.0.2.1:8080".parse().unwrap()
-            )
-            .is_err()
-        );
+        for address in ["192.0.2.1:8080", "[2001:db8::1]:1080"] {
+            let remote = Rules::new(vec![system.clone()], Mode::Socks5, address.parse().unwrap())?;
+            assert!(!remote.local_proxy);
+            identity::check_target(&remote)?;
+        }
+        for address in ["0.0.0.0:80", "[::]:1080", "224.1.1.1:1080", "192.0.2.1:0"] {
+            assert!(
+                Rules::new(vec![system.clone()], Mode::Http, address.parse().unwrap()).is_err()
+            );
+        }
         let rule = Rules::new(vec![system.clone(), system.clone()], Mode::Socks5, server)?;
         assert_eq!(rule.apps.read().unwrap().len(), 1);
         assert!(rule.selects(&system));

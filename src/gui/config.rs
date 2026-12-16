@@ -1,13 +1,14 @@
 use super::ipc::vault::Locked;
 use easyproxy::{
     divert::route::{is_name, same_exe},
+    proxy::Endpoint,
     tunnel::Mode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::{self, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -66,7 +67,8 @@ impl Default for Preferences {
 pub struct Config {
     pub version: u8,
     pub mode: Mode,
-    pub ipv6: bool,
+    #[serde(alias = "ipv6", deserialize_with = "read_host")]
+    pub host: String,
     pub port: String,
     #[serde(default)]
     alternate_port: Option<String>,
@@ -81,7 +83,7 @@ impl Default for Config {
         Self {
             version: 1,
             mode: Mode::Socks5,
-            ipv6: false,
+            host: "127.0.0.1".into(),
             port: "10808".into(),
             alternate_port: None,
             apps: vec![],
@@ -89,6 +91,20 @@ impl Default for Config {
             logins: vec![],
         }
     }
+}
+// Previous profiles stored the loopback address as an IPv6 toggle.
+fn read_host<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Host {
+        Name(String),
+        Legacy(bool),
+    }
+    Host::deserialize(deserializer).map(|value| match value {
+        Host::Name(host) => host,
+        Host::Legacy(true) => "::1".into(),
+        Host::Legacy(false) => "127.0.0.1".into(),
+    })
 }
 pub(super) fn profile_dir() -> io::Result<PathBuf> {
     let root =
@@ -153,25 +169,37 @@ impl Config {
         self.alternate_port = Some(std::mem::replace(&mut self.port, port));
         self.mode = mode;
     }
-    pub fn server(&self) -> Result<SocketAddr, String> {
+    pub fn server(&self) -> Result<Endpoint, String> {
         let port = self
             .port
+            .trim()
             .parse::<u16>()
             .ok()
             .filter(|n| *n > 0)
             .ok_or("Порт должен быть от 1 до 65535")?;
-        let ip: IpAddr = if self.ipv6 {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        };
-        Ok(SocketAddr::new(ip, port))
+        Endpoint::new(&self.host, port).map_err(|e| e.to_string())
     }
     pub fn login(&self) -> Option<&Locked> {
-        let server = self.server().ok()?;
+        let server = self.server().ok()?.to_string();
         self.logins
             .iter()
             .find(|a| a.server == server && a.mode == self.mode)
+    }
+    // Keep saved credentials bound to the configured name. Only the encrypted
+    // session copy passed to the worker is bound to the selected numeric IP.
+    pub fn session_login(&self, server: SocketAddr) -> io::Result<Option<Locked>> {
+        let Some(login) = self.login() else {
+            return Ok(None);
+        };
+        let endpoint = self.server().map_err(io::Error::other)?;
+        if let Endpoint::Ip(ip) = endpoint {
+            if ip != server {
+                return Err(io::Error::other("proxy credentials do not match endpoint"));
+            }
+            return Ok(Some(login.clone()));
+        }
+        let credentials = login.open(self.mode, endpoint)?;
+        Locked::seal(&credentials, self.mode, server).map(Some)
     }
     pub fn enabled(&self) -> Vec<PathBuf> {
         self.apps
@@ -185,18 +213,28 @@ impl Config {
     }
 }
 
-pub fn probe(mode: Mode, server: SocketAddr, locked: Option<Locked>) -> Result<String, String> {
+pub fn probe(mode: Mode, endpoint: Endpoint, locked: Option<Locked>) -> Result<String, String> {
     use easyproxy::{socks::Association, tunnel};
     let auth = locked
-        .map(|a| a.open(mode, server))
+        .map(|a| a.open(mode, &endpoint))
         .transpose()
         .map_err(|e| e.to_string())?;
-    let mut stream = tunnel::dial(server).map_err(|e| format!("Прокси недоступен. {e}"))?;
-    let local =
-        std::net::TcpListener::bind(SocketAddr::new(server.ip(), 0)).map_err(|e| e.to_string())?;
-    let dest = local.local_addr().map_err(|e| e.to_string())?;
+    let mut stream =
+        tunnel::dial_endpoint(&endpoint).map_err(|e| format!("Прокси недоступен. {e}"))?;
+    let server = stream.peer_addr().map_err(|e| e.to_string())?;
+    // A remote proxy cannot reach a listener on the client's loopback.
+    // Only the explicit Check button requests this external CONNECT.
+    let local;
+    let dest = if server.ip().is_loopback() {
+        local = std::net::TcpListener::bind(SocketAddr::new(server.ip(), 0))
+            .map_err(|e| e.to_string())?;
+        local.local_addr().map_err(|e| e.to_string())?
+    } else {
+        SocketAddr::from(([1, 1, 1, 1], 443))
+    };
     let tcp = tunnel::establish_with(&mut stream, mode, dest, auth.as_ref())
         .map_err(|e| format!("CONNECT · {e}"));
+    drop(stream);
     if mode == Mode::Http {
         tcp?;
         return Ok("TCP CONNECT принят  ·  UDP будет заблокирован".into());
@@ -213,6 +251,136 @@ pub fn probe(mode: Mode, server: SocketAddr, locked: Option<Locked>) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_loopback_profiles_migrate_without_changing_login_keys() -> io::Result<()> {
+        for (ipv6, host, key) in [
+            (false, "127.0.0.1", "127.0.0.1:10808"),
+            (true, "::1", "[::1]:10808"),
+        ] {
+            let old = serde_json::json!({
+                "version": 1, "mode":"Socks5", "ipv6":ipv6, "port":"10808", "apps":[],
+                "logins":[{"mode":"Socks5", "server":key, "ciphertext":[1,2,3]}],
+            });
+            let config: Config = serde_json::from_value(old)?;
+            assert_eq!(config.login().unwrap().server, key);
+            let saved = serde_json::to_value(config)?;
+            assert!(saved.get("ipv6").is_none());
+            assert_eq!(saved["host"], host);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hostname_login_is_bound_to_the_name_and_only_rekeyed_for_the_session() -> io::Result<()> {
+        let mut config = Config {
+            host: "Proxy.Example.org".into(),
+            ..Config::default()
+        };
+        let auth = easyproxy::socks::Credentials {
+            username: "test-user".into(),
+            password: "example-secret".into(),
+        };
+        let endpoint = config.server().unwrap();
+        config
+            .logins
+            .push(Locked::seal(&auth, config.mode, &endpoint)?);
+        let json = serde_json::to_string(&config)?;
+        assert!(!json.contains(&auth.password));
+        let mut config: Config = serde_json::from_str(&json)?;
+        config.host.make_ascii_lowercase();
+        let ip = "192.0.2.1:10808".parse().unwrap();
+        let session = config.session_login(ip)?.unwrap();
+        assert!(session.open(config.mode, ip)?.password == auth.password);
+        assert!(session.open(config.mode, &endpoint).is_err());
+        assert_eq!(config.login().unwrap().server, endpoint.to_string());
+        config.mode = Mode::Http;
+        assert!(config.login().is_none());
+        config.mode = Mode::Socks5;
+        config.port = "10809".into();
+        assert!(config.login().is_none());
+        config.port = "10808".into();
+        for other in ["other.example.org", "192.0.2.1"] {
+            config.host = other.into();
+            assert!(config.login().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a non-loopback IPv4 interface"]
+    fn non_loopback_connect_and_udp_round_trip() -> io::Result<()> {
+        use easyproxy::socks::Association;
+        use std::{
+            io::Read,
+            net::{TcpListener, UdpSocket},
+            thread,
+            time::Duration,
+        };
+
+        // Select the interface without sending a datagram. Both endpoints
+        // run on this machine and the mock never forwards a CONNECT request.
+        let route = UdpSocket::bind("0.0.0.0:0")?;
+        route.connect("192.0.2.1:9")?;
+        let ip = route.local_addr()?.ip();
+        assert!(!ip.is_loopback());
+        let proxy = TcpListener::bind((ip, 0))?;
+        let server = proxy.local_addr()?;
+        let udp = UdpSocket::bind((ip, 0))?;
+        let timeout = Some(Duration::from_secs(5));
+        udp.set_read_timeout(timeout)?;
+        let mock = thread::spawn(move || -> io::Result<()> {
+            let accept = || -> io::Result<_> {
+                let (stream, peer) = proxy.accept()?;
+                assert_eq!(peer.ip(), ip);
+                stream.set_read_timeout(timeout)?;
+                Ok(stream)
+            };
+            let mut http = accept()?;
+            let expected = b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n";
+            let mut header = vec![0; expected.len()];
+            http.read_exact(&mut header)?;
+            assert_eq!(header, expected);
+            http.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+            for (command, echo) in [(1, false), (3, false), (3, true)] {
+                let mut stream = accept()?;
+                let mut hello = [0; 3];
+                stream.read_exact(&mut hello)?;
+                assert_eq!(hello, [5, 1, 0]);
+                stream.write_all(&[5, 0])?;
+                let mut request = [0; 10];
+                stream.read_exact(&mut request)?;
+                if command == 1 {
+                    assert_eq!(request, [5, 1, 0, 1, 1, 1, 1, 1, 1, 187]);
+                } else {
+                    assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+                }
+                let [hi, lo] = udp.local_addr()?.port().to_be_bytes();
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, hi, lo])?;
+                if echo {
+                    let mut packet = [0; 128];
+                    let (len, peer) = udp.recv_from(&mut packet)?;
+                    assert_eq!(peer.ip(), ip);
+                    assert_eq!(
+                        &packet[..len],
+                        b"\x00\x00\x00\x01\xc0\x00\x02\x02\x23\x28ping"
+                    );
+                    udp.send_to(&packet[..len], peer)?;
+                    assert_eq!(stream.read(&mut [0])?, 0);
+                }
+            }
+            Ok(())
+        });
+        for mode in [Mode::Http, Mode::Socks5] {
+            probe(mode, Endpoint::Ip(server), None).map_err(io::Error::other)?;
+        }
+        let assoc = Association::open(server)?;
+        assoc.request("192.0.2.2:9000".parse().unwrap(), b"ping", |body| {
+            body == b"ping"
+        })?;
+        drop(assoc);
+        mock.join().unwrap()
+    }
+
     #[test]
     fn english_is_the_default_and_saved_language_takes_precedence() {
         assert!(Config::default().prefs.english);
@@ -244,7 +412,7 @@ mod tests {
         };
         c.select_mode(Mode::Http);
         assert_eq!(c.server().unwrap(), "127.0.0.1:10809".parse().unwrap());
-        c.ipv6 = true;
+        c.host = "::1".into();
         c.port = "8888".into();
         let mut restored: Config =
             serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();

@@ -22,6 +22,38 @@ fn click(pos: Pos2) -> Vec<Event> {
     vec![Event::PointerMoved(pos), button(true), button(false)]
 }
 
+#[test]
+fn address_field_splits_pasted_endpoints_and_locks_while_routing() {
+    for (paste, host, port) in [
+        ("proxy.example.org:1080", "proxy.example.org", "1080"),
+        ("[2001:db8::1]:3128", "2001:db8::1", "3128"),
+        ("2001:db8::1", "2001:db8::1", "10808"),
+        ("http://user:pass@proxy.example.org", "", "10808"),
+    ] {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let mut app = Window::new(Config::default(), None, false);
+        app.config.host.clear();
+        let render = |app: &mut Window, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.view(ctx));
+        };
+        render(&mut app, vec![]);
+        render(&mut app, click(pos2(238., 169.)));
+        render(&mut app, vec![Event::Paste(paste.into())]);
+        assert_eq!(app.config.host, host);
+        assert_eq!(app.config.port, port);
+        assert!(app.save_at.is_some());
+        app.state = State::Running;
+        render(&mut app, vec![Event::Text("x".into())]);
+        assert_eq!(app.config.host, host);
+    }
+}
+
 fn open(dialog: Dialog) -> (Context, Window, Rect) {
     let ctx = Context::default();
     fonts(&ctx);

@@ -1,7 +1,7 @@
 //! Profile-bound Windows DPAPI. Only ciphertext goes into JSON and the IPC channel.
 use easyproxy::{socks::Credentials, tunnel::Mode};
 use serde::{Deserialize, Serialize};
-use std::{io, net::SocketAddr, ptr};
+use std::{io, ptr};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{
@@ -13,15 +13,10 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Locked {
     pub mode: Mode,
-    pub server: SocketAddr,
+    pub server: String,
     ciphertext: Vec<u8>,
 }
-fn protect(
-    input: &[u8],
-    mode: Mode,
-    server: SocketAddr,
-    seal: bool,
-) -> io::Result<Zeroizing<Vec<u8>>> {
+fn protect(input: &[u8], mode: Mode, server: &str, seal: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let key = format!("easyproxy/v1/{mode:?}/{server}");
     let blob = |v: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: v.len() as u32,
@@ -66,20 +61,21 @@ fn protect(
     }
 }
 impl Locked {
-    pub fn seal(auth: &Credentials, mode: Mode, server: SocketAddr) -> io::Result<Self> {
+    pub fn seal(auth: &Credentials, mode: Mode, server: impl ToString) -> io::Result<Self> {
         auth.validate(mode == Mode::Http)?;
+        let server = server.to_string();
         let bytes = Zeroizing::new(serde_json::to_vec(&(&auth.username, &auth.password))?);
         Ok(Self {
             mode,
+            ciphertext: protect(&bytes, mode, &server, true)?.to_vec(),
             server,
-            ciphertext: protect(&bytes, mode, server, true)?.to_vec(),
         })
     }
-    pub fn open(&self, mode: Mode, server: SocketAddr) -> io::Result<Credentials> {
-        if self.mode != mode || self.server != server {
+    pub fn open(&self, mode: Mode, server: impl ToString) -> io::Result<Credentials> {
+        if self.mode != mode || self.server != server.to_string() {
             return Err(io::Error::other("proxy credentials do not match endpoint"));
         }
-        let data = protect(&self.ciphertext, mode, server, false)?;
+        let data = protect(&self.ciphertext, mode, &self.server, false)?;
         let (username, password) = serde_json::from_slice(&data)?;
         let c = Credentials { username, password };
         c.validate(mode == Mode::Http)?;
@@ -92,7 +88,7 @@ mod tests {
     use super::*;
     #[test]
     fn encrypted_json_round_trip_is_endpoint_bound() -> io::Result<()> {
-        let server = "127.0.0.1:10808".parse().unwrap();
+        let server: std::net::SocketAddr = "127.0.0.1:10808".parse().unwrap();
         let c = Credentials {
             username: "test-user".into(),
             password: "only-for-test".into(),
@@ -104,8 +100,8 @@ mod tests {
         let clear = saved.open(Mode::Socks5, server)?;
         assert!(clear.password == c.password && clear.username == c.username);
         assert!(saved.open(Mode::Http, server).is_err());
-        saved.server.set_port(1234);
-        assert!(saved.open(Mode::Socks5, saved.server).is_err());
+        saved.server = "127.0.0.1:1234".into();
+        assert!(saved.open(Mode::Socks5, &saved.server).is_err());
         Ok(())
     }
 }

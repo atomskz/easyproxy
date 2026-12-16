@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Route selected apps through local or remote SOCKS5 and HTTP CONNECT servers. Enter an IPv4 address, IPv6 address or hostname in the GUI or CLI.
+- Check remote proxies and save a separate login for each proxy type, host and port. Existing loopback settings and saved credentials carry over.
+
+### Upgrade
+
+- If you installed the optional Windows service with v0.1.1 or earlier, uninstall and reinstall it in **Settings** to enable remote proxies.
+
 ## [0.1.1] - 2026-12-17
 
 ### Changed

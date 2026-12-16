@@ -61,7 +61,7 @@ pub(crate) fn address(buf: &mut Vec<u8>, addr: SocketAddr) {
     buf.extend(addr.port().to_be_bytes());
 }
 
-fn read_address(mut r: impl Read) -> io::Result<SocketAddr> {
+fn read_address(mut r: impl Read, relay_server: Option<SocketAddr>) -> io::Result<SocketAddr> {
     let mut tag = [0];
     r.read_exact(&mut tag)?;
     let ip = match tag[0] {
@@ -75,6 +75,26 @@ fn read_address(mut r: impl Read) -> io::Result<SocketAddr> {
             r.read_exact(&mut ip)?;
             IpAddr::V6(Ipv6Addr::from(ip))
         }
+        3 => {
+            // Only a control reply can trigger DNS, never an incoming datagram.
+            let server = relay_server.ok_or_else(|| invalid("expected numeric SOCKS5 address"))?;
+            let mut size = [0];
+            r.read_exact(&mut size)?;
+            let mut name = vec![0; usize::from(size[0])];
+            r.read_exact(&mut name)?;
+            let name =
+                std::str::from_utf8(&name).map_err(|_| invalid("invalid UDP relay hostname"))?;
+            let mut port = [0; 2];
+            r.read_exact(&mut port)?;
+            return crate::proxy::Endpoint::new(name, u16::from_be_bytes(port))?
+                .resolve()?
+                .into_iter()
+                .find(|addr| {
+                    addr.is_ipv4() == server.is_ipv4()
+                        && addr.ip().is_loopback() == server.ip().is_loopback()
+                })
+                .ok_or_else(|| invalid("UDP relay address family mismatch"));
+        }
         _ => return Err(invalid("expected numeric SOCKS5 address")),
     };
     let mut port = [0; 2];
@@ -86,7 +106,7 @@ pub(crate) fn unpack(mut buf: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
     buf = buf
         .strip_prefix(&[0, 0, 0])
         .ok_or_else(|| invalid("invalid RSV or fragmented UDP"))?;
-    let from = read_address(&mut buf)?;
+    let from = read_address(&mut buf, None)?;
     Ok((from, buf))
 }
 
@@ -136,31 +156,31 @@ impl Association {
         Self::open_with(server, None)
     }
     pub fn open_with(server: SocketAddr, auth: Option<&Credentials>) -> io::Result<Self> {
-        if !server.ip().is_loopback() || server.port() == 0 {
-            return Err(invalid(
-                "the proxy must be a loopback address with a nonzero port",
-            ));
-        }
+        crate::proxy::validate(server)?;
         let mut control = TcpStream::connect_timeout(&server, TIMEOUT)?;
         control.set_read_timeout(Some(TIMEOUT))?;
         control.set_write_timeout(Some(TIMEOUT))?;
         negotiate(&mut control, auth)?;
         let socket = UdpSocket::bind(SocketAddr::new(control.local_addr()?.ip(), 0))?;
         let mut cmd = vec![5, 3, 0];
-        address(&mut cmd, socket.local_addr()?);
+        // A remote server may see a different address and port through NAT.
+        // RFC 1928 allows all zeroes when that external endpoint is unknown.
+        let client = if server.ip().is_loopback() {
+            socket.local_addr()?
+        } else if server.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        address(&mut cmd, client);
         control.write_all(&cmd)?;
         let mut rep = [0; 3];
         control.read_exact(&mut rep)?;
         if rep != [5, 0, 0] {
             return Err(invalid(&format!("UDP ASSOCIATE refused: {rep:?}")));
         }
-        let mut relay = read_address(&control)?;
-        if relay.ip().is_unspecified() {
-            relay.set_ip(server.ip());
-        }
-        if !relay.ip().is_loopback() || relay.port() == 0 {
-            return Err(invalid("UDP relay outside loopback or invalid port"));
-        }
+        let advertised = read_address(&control, Some(server))?;
+        let relay = relay_address(server, advertised)?;
         socket.connect(relay)?;
         control.set_nonblocking(true)?;
         Ok(Self { control, socket })
@@ -248,14 +268,62 @@ impl Association {
     }
 }
 
+fn relay_address(server: SocketAddr, advertised: SocketAddr) -> io::Result<SocketAddr> {
+    let ip = advertised.ip().to_canonical();
+    let relay = SocketAddr::new(
+        if ip.is_unspecified() { server.ip() } else { ip },
+        advertised.port(),
+    );
+    if crate::proxy::validate(relay).is_err()
+        || relay.ip().is_loopback() != server.ip().is_loopback()
+        || relay.is_ipv4() != server.is_ipv4()
+    {
+        return Err(invalid("Invalid SOCKS5 UDP relay address"));
+    }
+    Ok(relay)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
 
     #[test]
-    fn refuses_remote_proxy_and_untrusted_relay() -> io::Result<()> {
-        assert!(Association::open("192.0.2.1:1080".parse().unwrap()).is_err());
+    fn remote_relays_accept_routable_addresses_and_wildcards() -> io::Result<()> {
+        let server = "192.0.2.1:1080".parse().unwrap();
+        for (advertised, expected) in [
+            ("0.0.0.0:4000", "192.0.2.1:4000"),
+            ("[::]:4000", "192.0.2.1:4000"),
+            ("192.0.2.2:4001", "192.0.2.2:4001"),
+        ] {
+            assert_eq!(
+                relay_address(server, advertised.parse().unwrap())?,
+                expected.parse().unwrap()
+            );
+        }
+        let v6 = "[2001:db8::1]:1080".parse().unwrap();
+        assert_eq!(
+            relay_address(v6, "[::]:1234".parse().unwrap())?,
+            "[2001:db8::1]:1234".parse().unwrap()
+        );
+        for bad in [
+            "127.0.0.1:80",
+            "[::1]:80",
+            "0.0.0.0:0",
+            "224.1.1.1:123",
+            "[2001:db8::1]:80",
+        ] {
+            assert!(relay_address(server, bad.parse().unwrap()).is_err());
+        }
+        let domain = b"\x03\x09localhost\x04\x38";
+        let local = "127.0.0.1:1080".parse().unwrap();
+        assert_eq!(read_address(&domain[..], Some(local))?, local);
+        assert!(read_address(&domain[..], None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_proxy_cannot_redirect_udp_off_machine() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let proxy = listener.local_addr()?;
         let bg = thread::spawn(move || -> io::Result<()> {
@@ -298,7 +366,7 @@ mod tests {
             tcp.write_all(&[5, 0])?;
             tcp.read_exact(&mut hello)?;
             assert_eq!(hello, [5, 3, 0]);
-            let client = read_address(&tcp)?;
+            let client = read_address(&tcp, None)?;
             let relay = UdpSocket::bind("127.0.0.1:0")?;
             relay.set_read_timeout(Some(TIMEOUT))?;
             let mut response = vec![5, 0, 0];

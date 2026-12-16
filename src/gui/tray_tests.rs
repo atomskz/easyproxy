@@ -56,7 +56,8 @@ fn tray_labels_colors_and_stale_commands() {
     assert_eq!(waiting.action, Some(RoutingAction::CancelWait));
     let (guard, _) = mpsc::channel();
     let (_tx, result) = mpsc::channel();
-    app.waiting = Some(super::super::StartupWait {
+    app.waiting = Some(super::super::ProxyWait {
+        require_service: true,
         result,
         _cancel_on_drop: guard,
     });

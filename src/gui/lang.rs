@@ -5,6 +5,27 @@ pub fn translator(english: bool) -> fn(&'static str, &'static str) -> &'static s
 // Map messages returned across the IPC boundary as well as local validation.
 // Keep OS codes and paths intact.
 pub fn message(text: &str, english: bool) -> String {
+    if text.contains("expected 127.0.0.1 or [::1] with a nonzero port") {
+        return translator(english)(
+            "Чтобы использовать удалённый прокси, переустановите службу Windows в настройках easyproxy.",
+            "Reinstall the Windows service in easyproxy settings to use a remote proxy.",
+        )
+        .into();
+    }
+    for (ru, en) in [
+        ("Прокси недоступен. ", "Proxy unavailable. "),
+        ("TCP принят. UDP · ", "TCP accepted. UDP · "),
+        ("UDP разрешён. CONNECT · ", "UDP accepted. CONNECT · "),
+        ("CONNECT · ", "CONNECT · "),
+    ] {
+        if let Some(detail) = text.strip_prefix(ru) {
+            return format!(
+                "{}{}",
+                translator(english)(ru, en),
+                message(detail, english)
+            );
+        }
+    }
     for (ru, en) in [
         (
             "Для автозапуска с правилами установите службу в настройках",
@@ -75,6 +96,27 @@ pub fn message(text: &str, english: bool) -> String {
             "Port must be between 1 and 65535",
         ),
         ("Прокси недоступен.", "Proxy unavailable."),
+        (
+            "Введите IP-адрес или имя хоста прокси без порта и протокола",
+            "Enter a valid proxy IP address or hostname",
+        ),
+        (
+            "Не удалось определить IP-адрес прокси.",
+            "Could not resolve proxy hostname.",
+        ),
+        (
+            "Данные для входа сохранены для другого прокси",
+            "proxy credentials do not match endpoint",
+        ),
+        (
+            "Прокси вернул недопустимый адрес для UDP",
+            "Invalid SOCKS5 UDP relay address",
+        ),
+        ("Некорректное имя сервера UDP", "invalid UDP relay hostname"),
+        (
+            "Адреса прокси и сервера UDP используют разные версии IP",
+            "UDP relay address family mismatch",
+        ),
         (
             "TCP CONNECT принят  ·  UDP будет заблокирован",
             "TCP CONNECT accepted  ·  UDP will be blocked",

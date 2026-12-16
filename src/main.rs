@@ -1,17 +1,17 @@
-use easyproxy::probe;
 #[cfg(windows)]
 use easyproxy::{bench, divert, split, tcp_test, tunnel};
+use easyproxy::{probe, proxy::Endpoint};
 use std::{env, error::Error, process::ExitCode};
 
-const USAGE: &str = "Usage: easyproxy gui\n       easyproxy udp|udp-shared|udp-reverse [127.0.0.1:10808] [samples]
+const USAGE: &str = "Usage: easyproxy gui\n       easyproxy udp|udp-shared|udp-reverse [host:port] [samples]
        easyproxy baseline|owners [rounds]
        easyproxy owners-external
-       easyproxy split-test [127.0.0.1:10808]
+       easyproxy split-test [host:port]
        easyproxy tcp-test
        easyproxy route-test
-       easyproxy route <socks5|http> [--proxy loopback:port] [--seconds 60] [--apps file] [exe-path-or-name ...]
-       easyproxy route-udp <full-exe-path> [seconds] [127.0.0.1:10808]
-       easyproxy route-tcp <full-exe-path> <socks5|http> [seconds] [loopback:port]";
+       easyproxy route <socks5|http> [--proxy host:port] [--seconds 60] [--apps file] [exe-path-or-name ...]
+       easyproxy route-udp <full-exe-path> [seconds] [host:port]
+       easyproxy route-tcp <full-exe-path> <socks5|http> [seconds] [host:port]";
 
 #[cfg(windows)]
 fn bench_command(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -31,7 +31,8 @@ fn bench_command(args: &[String]) -> Result<(), Box<dyn Error>> {
         split::verify(
             args.get(1)
                 .map_or("127.0.0.1:10808", String::as_str)
-                .parse()?,
+                .parse::<Endpoint>()?
+                .select()?,
             &mut report,
         )
     } else if args[0] == "owners-external" {
@@ -125,7 +126,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     mode.unwrap_or(tunnel::Mode::Socks5).default_server(),
                     String::as_str,
                 )
-                .parse()?;
+                .parse::<Endpoint>()?
+                .select()?;
             if let Some(mode) = mode {
                 let relay =
                     divert::tcp::Relay::start(std::path::absolute(path)?, mode, server, None)?;
@@ -167,7 +169,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let server = args
                 .get(1)
                 .map_or("127.0.0.1:10808", String::as_str)
-                .parse()?;
+                .parse::<Endpoint>()?
+                .select()?;
             let n = args.get(2).map_or("3", String::as_str).parse()?;
             if !(1..=10).contains(&n) {
                 return Err("samples must be in 1..=10".into());
