@@ -40,6 +40,38 @@ fn open(dialog: Dialog) -> (Context, Window, Rect) {
 }
 
 #[test]
+fn dialog_hints_and_carets_stay_centered_when_typing() {
+    for (dialog, hint) in [
+        (Dialog::Add, "Search by name or path…"),
+        (Dialog::ByName, "Discord.exe"),
+        (Dialog::Auth, "Enter username"),
+        (Dialog::Auth, "Enter password"),
+    ] {
+        let (ctx, mut app, _) = open(dialog);
+        let output = frame(&ctx, &mut app, 1., vec![]);
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == hint => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("missing hint");
+        frame(&ctx, &mut app, 1.1, click(text.center()));
+        let typed = frame(&ctx, &mut app, 1.2, vec![Event::Text("a".into())]);
+        let field = typed.platform_output.ime.expect("missing text input");
+        let center = field.rect.center().y;
+        assert!((text.center().y - center).abs() <= 1., "{hint}");
+        assert!(
+            (field.cursor_rect.center().y - center).abs() <= 1.,
+            "{hint}"
+        );
+    }
+}
+
+#[test]
 fn all_modals_close_from_the_top_right_and_fade_with_the_backdrop() {
     for dialog in [
         Dialog::Settings,

@@ -947,6 +947,12 @@ impl ClosingPopup {
     }
 }
 
+fn dialog_input(value: &mut String) -> TextEdit<'_> {
+    TextEdit::singleline(value)
+        .vertical_align(Align::Center)
+        .margin(Margin::symmetric(10, 2))
+}
+
 fn close_button(ui: &mut Ui, p: Colors, label: &str) -> Response {
     let (area, response) = ui.allocate_exact_size(Vec2::splat(32.), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
@@ -1075,7 +1081,7 @@ impl Window {
             Dialog::Add => {
                 let input = ui.add_sized(
                     [408., 34.],
-                    TextEdit::singleline(&mut self.query)
+                    dialog_input(&mut self.query)
                         .hint_text(tr("Поиск по имени или пути…", "Search by name or path…")),
                 );
                 if self.focus_search {
@@ -1436,7 +1442,7 @@ impl Window {
         ));
         let edit = ui.add_sized(
             [408., 36.],
-            TextEdit::singleline(&mut self.query)
+            dialog_input(&mut self.query)
                 .hint_text("Discord.exe")
                 .char_limit(255),
         );
@@ -1518,7 +1524,7 @@ impl Window {
         ui.label(tr("Логин", "Username"));
         let username = ui.add_sized(
             [408., 34.],
-            TextEdit::singleline(&mut self.login.username)
+            dialog_input(&mut self.login.username)
                 .id(Id::new("login-name"))
                 .hint_text(tr("Введите логин", "Enter username"))
                 .char_limit(2048),
@@ -1526,7 +1532,7 @@ impl Window {
         ui.label(tr("Пароль", "Password"));
         let password = ui.add_sized(
             [408., 34.],
-            TextEdit::singleline(&mut self.login.password)
+            dialog_input(&mut self.login.password)
                 .id(Id::new("login-password"))
                 .hint_text(tr("Введите пароль", "Enter password"))
                 .char_limit(2048)
