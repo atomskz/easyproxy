@@ -53,7 +53,7 @@ impl Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            english: false,
+            english: true,
             dark: None,
             scale: 100,
             startup: false,
@@ -213,6 +213,25 @@ pub fn probe(mode: Mode, server: SocketAddr, locked: Option<Locked>) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn english_is_the_default_and_saved_language_takes_precedence() {
+        assert!(Config::default().prefs.english);
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().english);
+        for english in [false, true] {
+            let prefs = Preferences {
+                english,
+                ..Default::default()
+            };
+            let data = serde_json::to_vec(&prefs).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Preferences>(&data)
+                    .unwrap()
+                    .english,
+                english
+            );
+        }
+    }
+
     #[test]
     fn settings_remember_ports_and_disabled_rules() {
         let mut c = Config {

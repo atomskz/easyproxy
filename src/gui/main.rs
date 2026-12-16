@@ -119,7 +119,7 @@ enum Dialog {
     ConfirmHttp,
     Settings,
     Auth,
-    ByName(Option<usize>),
+    ByName,
 }
 struct Window {
     config: Config,
@@ -142,6 +142,7 @@ struct Window {
     checking: Option<Receiver<Result<String, String>>>,
     notice: Option<(String, bool)>,
     dialog: Option<Dialog>,
+    closing_popup: Option<view::ClosingPopup>,
     query: String,
     focus_search: bool,
     started: Option<Instant>,
@@ -204,6 +205,7 @@ impl Window {
             pending: None,
             checking: None,
             dialog: None,
+            closing_popup: None,
             query: String::new(),
             focus_search: false,
             started: None,
@@ -319,7 +321,7 @@ impl Window {
             self.save();
         }
     }
-    fn add(&mut self, path: PathBuf, index: Option<usize>) {
+    fn add(&mut self, path: PathBuf) {
         if self.config.contains(&path) {
             self.fail("Приложение уже в списке");
             return;
@@ -333,25 +335,15 @@ impl Window {
             self.fail("Выберите исполняемый файл другого приложения");
             return;
         }
-        if self
-            .config
-            .apps
-            .iter()
-            .enumerate()
-            .any(|(i, a)| Some(i) != index && overlap(&a.path, &path))
-        {
+        if self.config.apps.iter().any(|a| overlap(&a.path, &path)) {
             self.fail("name and path rules overlap");
             return;
         }
         let mut next = self.config.clone();
-        if let Some(i) = index {
-            next.apps[i].path = path;
-        } else {
-            next.apps.push(Item {
-                path,
-                enabled: true,
-            });
-        }
+        next.apps.push(Item {
+            path,
+            enabled: true,
+        });
         self.update_list(next);
     }
     fn start(&mut self, require_service: bool) {
@@ -680,10 +672,14 @@ fn main() {
     }
     let (mut config, notice) = match Config::load() {
         Ok(c) => (c, None),
-        Err(e) => (
-            Config::default(),
-            Some((format!("Ошибка чтения настроек. {e}"), true)),
-        ),
+        Err(e) => {
+            let config = Config::default();
+            let error = lang::message(
+                &format!("Ошибка чтения настроек. {e}"),
+                config.prefs.english,
+            );
+            (config, Some((error, true)))
+        }
     };
     let launch = config.prefs.launch(startup);
     if launch == config::Launch::Skip && notice.is_none() {

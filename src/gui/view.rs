@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+#[path = "popup_tests.rs"]
+mod popup_tests;
+
 const BLUE: Color32 = Color32::from_rgb(44, 100, 232);
 const GREEN: Color32 = Color32::from_rgb(21, 182, 124);
 const RED: Color32 = Color32::from_rgb(207, 60, 78);
@@ -916,11 +920,67 @@ fn choose_exe(english: bool) -> Option<PathBuf> {
         .pick_file()
 }
 
+// Only retain the last painted frame. Closing can remove the selected row or
+// clear a login immediately, and none of the controls should run a second time.
+pub(super) struct ClosingPopup {
+    layer: LayerId,
+    paint: layers::PaintList,
+    started: f64,
+}
+
+impl ClosingPopup {
+    fn show(&self, ctx: &Context) -> bool {
+        let duration = ctx.style().animation_time;
+        let elapsed = ctx.input(|i| (i.time - self.started) as f32);
+        if elapsed >= duration || duration <= 0. {
+            return false;
+        }
+        ctx.memory_mut(|memory| memory.set_modal_layer(self.layer));
+        let mut painter = ctx.layer_painter(self.layer);
+        painter.set_opacity(1. - emath::easing::quadratic_out(elapsed / duration));
+        for entry in self.paint.all_entries() {
+            painter.set_clip_rect(entry.clip_rect);
+            painter.add(entry.shape.clone());
+        }
+        ctx.request_repaint();
+        true
+    }
+}
+
+fn close_button(ui: &mut Ui, p: Colors, label: &str) -> Response {
+    let (area, response) = ui.allocate_exact_size(Vec2::splat(32.), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let active = response.hovered() || response.has_focus();
+    if active {
+        ui.painter().rect_filled(area, 8, p.soft);
+    }
+    let color = if active { p.accent } else { p.sub };
+    for dx in [-5., 5.] {
+        let offset = vec2(dx, 5.);
+        line(
+            ui,
+            area.center() - offset,
+            area.center() + offset,
+            color,
+            1.8,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
 impl Window {
     fn popup(&mut self, ctx: &Context, p: Colors) {
         let Some(dialog) = self.dialog else {
+            if let Some(closing) = &self.closing_popup
+                && !closing.show(ctx)
+            {
+                self.closing_popup = None;
+            }
             return;
         };
+        self.closing_popup = None;
         let modal = Modal::new(Id::new("popup")).frame(
             Frame::new()
                 .fill(p.paper)
@@ -931,6 +991,18 @@ impl Window {
         if response.should_close() {
             self.dialog = None;
         }
+        if self.dialog.is_none() {
+            let layer = response.response.layer_id;
+            let started = ctx.input(|i| i.time);
+            self.closing_popup =
+                ctx.graphics(|g| g.get(layer).cloned())
+                    .map(|paint| ClosingPopup {
+                        layer,
+                        paint,
+                        started,
+                    });
+            ctx.request_repaint();
+        }
     }
 
     fn popup_body(&mut self, dialog: Dialog, ui: &mut Ui, p: Colors) {
@@ -939,22 +1011,26 @@ impl Window {
         ui.style_mut().visuals.override_text_color = Some(p.text);
         ui.visuals_mut().extreme_bg_color = p.bg;
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.line);
-        ui.horizontal(|ui| {
-            ui.heading(match dialog {
-                Dialog::Add => tr("Добавить приложение", "Add application"),
-                Dialog::Details(_) => tr("Приложение", "Application"),
-                Dialog::Info => tr("О сеансе", "Session details"),
-                Dialog::ConfirmHttp => tr("Только TCP", "TCP only"),
-                Dialog::Settings => tr("Настройки", "Settings"),
-                Dialog::Auth => tr("Вход на прокси", "Proxy login"),
-                Dialog::ByName(_) => tr("По имени процесса", "By process name"),
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(tr("Закрыть", "Close")).clicked() {
-                    self.dialog = None;
-                }
-            });
-        });
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 32.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.heading(match dialog {
+                    Dialog::Add => tr("Добавить приложение", "Add application"),
+                    Dialog::Details(_) => tr("Приложение", "Application"),
+                    Dialog::Info => tr("О сеансе", "Session details"),
+                    Dialog::ConfirmHttp => tr("Только TCP", "TCP only"),
+                    Dialog::Settings => tr("Настройки", "Settings"),
+                    Dialog::Auth => tr("Вход на прокси", "Proxy login"),
+                    Dialog::ByName => tr("По имени процесса", "By process name"),
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if close_button(ui, p, tr("Закрыть", "Close")).clicked() {
+                        self.dialog = None;
+                    }
+                });
+            },
+        );
         ui.separator();
         if let Some(err) = &self.dialog_error {
             ui.colored_label(p.warn, err);
@@ -970,7 +1046,7 @@ impl Window {
                     .max_height(height)
                     .show(ui, |ui| self.settings(ui, p));
             }
-            Dialog::ByName(i) => self.name_dialog(ui, p, i),
+            Dialog::ByName => self.name_dialog(ui, p),
             Dialog::Auth => self.auth_dialog(ui, p),
             Dialog::ConfirmHttp => {
                 ui.label(tr("HTTP CONNECT заблокирует UDP выбранных приложений. Голос в Discord и QUIC могут перестать работать.","HTTP CONNECT will block UDP for selected apps. Discord voice and QUIC may stop working."));
@@ -1087,23 +1163,22 @@ impl Window {
                         .clicked()
                     {
                         self.focus_search = true;
-                        self.dialog = Some(Dialog::ByName(None));
+                        self.dialog = Some(Dialog::ByName);
                     }
                 });
                 if let Some(path) = selected {
                     self.dialog = None;
-                    self.add(path, None);
+                    self.add(path);
                 }
             }
             Dialog::Details(i) => {
-                let path = self.config.apps[i].path.clone();
-                ui.label(RichText::new(system::name(&path)).font(strong(16.)));
+                let path = &self.config.apps[i].path;
                 ui.add(
-                    Label::new(RichText::new(path.display().to_string()).color(p.sub))
+                    Label::new(RichText::new(system::name(path)).font(strong(16.)))
                         .wrap()
                         .selectable(true),
                 );
-                if is_name(&path) {
+                if is_name(path) {
                     ui.colored_label(
                         p.warn,
                         tr(
@@ -1111,20 +1186,14 @@ impl Window {
                             "All folders · every process with this name",
                         ),
                     );
+                } else {
+                    ui.add(
+                        Label::new(RichText::new(path.display().to_string()).color(p.sub))
+                            .wrap()
+                            .selectable(true),
+                    );
                 }
-                if ui
-                    .button(if is_name(&path) {
-                        tr("Изменить имя…", "Edit name…")
-                    } else {
-                        tr("Искать по имени вместо пути…", "Match by name instead…")
-                    })
-                    .clicked()
-                {
-                    self.query = system::name(&path);
-                    self.focus_search = true;
-                    self.dialog = Some(Dialog::ByName(Some(i)));
-                }
-                let (rates, total) = self.usage.for_app(&path);
+                let (rates, total) = self.usage.for_app(path);
                 ui.separator();
                 for (j, (t, c)) in [
                     (tr("Получено", "Received"), p.teal),
@@ -1144,31 +1213,29 @@ impl Window {
                     );
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Заменить файл…", "Replace file…")).clicked()
-                        && let Some(path) = choose_exe(self.config.prefs.english)
-                    {
-                        self.dialog = None;
-                        self.add(path, Some(i));
-                    }
-                    if ui
-                        .button(
-                            RichText::new(tr("Удалить из списка", "Remove from list")).color(
-                                if ui.visuals().dark_mode {
-                                    rgb(0xff9ca7)
-                                } else {
-                                    RED
-                                },
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.dialog = None;
-                        let mut next = self.config.clone();
-                        next.apps.remove(i);
-                        self.update_list(next);
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 34.),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if ui
+                            .button(
+                                RichText::new(tr("Удалить из списка", "Remove from list")).color(
+                                    if ui.visuals().dark_mode {
+                                        rgb(0xff9ca7)
+                                    } else {
+                                        RED
+                                    },
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.dialog = None;
+                            let mut next = self.config.clone();
+                            next.apps.remove(i);
+                            self.update_list(next);
+                        }
+                    },
+                );
             }
             Dialog::Info => {
                 if let Some((note, error)) = &self.notice {
@@ -1361,7 +1428,7 @@ impl Window {
         }
     }
 
-    fn name_dialog(&mut self, ui: &mut Ui, p: Colors, index: Option<usize>) {
+    fn name_dialog(&mut self, ui: &mut Ui, p: Colors) {
         let tr = translator(self.config.prefs.english);
         ui.label(tr(
             "Введите имя EXE. Правило сохранится при смене каталога после обновления.",
@@ -1411,14 +1478,10 @@ impl Window {
                 );
                 return;
             }
-            if index.is_none_or(|i| {
-                !easyproxy::divert::route::same_exe(&self.config.apps[i].path, &file)
-            }) {
-                self.add(file, index);
-                if let Some((note, true)) = &self.notice {
-                    self.dialog_error = Some(note.clone());
-                    return;
-                }
+            self.add(file);
+            if let Some((note, true)) = &self.notice {
+                self.dialog_error = Some(note.clone());
+                return;
             }
             self.dialog = None;
         }

@@ -27,7 +27,7 @@ easyproxy is a Rust desktop app for **Windows 11 x64**. It routes traffic throug
 This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP CONNECT](#proxy-settings).
 
 1. Open the [latest release](https://github.com/atomskz/easyproxy/releases/latest) and download the Windows x64 ZIP under **Assets**. Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
-2. Open `bin\easyproxy-gui.exe`. The interface starts in Russian. Click the gear in the top right and select **English** in the first row.
+2. Open `bin\easyproxy-gui.exe`. To switch between English and Russian, click the gear in the top right and choose a language in the first row.
 3. Under **Local proxy**, select **SOCKS5** and enter your server's port. Use **Login** if it requires credentials, then click **Check**.
 4. Choose **Applications → Add → By process name**, enter `Discord.exe` and click **Save**. Leave Chrome off the list or disable its rule.
 5. Click **Start** and approve the Windows prompt if asked. Once you see **Routing enabled**, restart Discord and join a voice channel.
@@ -57,7 +57,7 @@ You can add, remove or toggle rules while routing is active. Apps without an ena
 | **Choose .exe file…** | Select a specific installation while the app is closed. |
 | **By process name** | Match every executable with that name under your Windows account, in any folder. |
 
-If an update breaks a path rule, open the app's **…** menu and choose **Match by name instead…**.
+To change a rule, open the app's **…** menu, select **Remove from list**, then add the app again. If updates move the executable to a new folder, choose **By process name** when adding it.
 
 > [!IMPORTANT]
 > Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
@@ -66,7 +66,7 @@ If an update breaks a path rule, open the app's **…** menu and choose **Match 
 
 - **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. Starting a new session resets the counters.
 - **Close the window** to keep easyproxy running in the system tray. Click the icon to reopen it. Right-click to start or stop routing, or choose **Exit** to quit.
-- **Customize the interface** in **Settings**. Choose English or Russian, adjust the scale or switch between light, dark and system themes.
+- **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
 
 ## Start with Windows
 
