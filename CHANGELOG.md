@@ -1,15 +1,29 @@
 # Changelog
 
-## Unreleased
+## [0.1.2] - 2026-12-17
+
+easyproxy now routes selected apps through a proxy on your PC, on your local network or on the internet.
 
 ### Added
 
-- Route selected apps through local or remote SOCKS5 and HTTP CONNECT servers. Enter an IPv4 address, IPv6 address or hostname in the GUI or CLI.
-- Check remote proxies and save a separate login for each proxy type, host and port. Existing loopback settings and saved credentials carry over.
+- Enter an IPv4 address, IPv6 address or hostname for SOCKS5 and HTTP CONNECT in the desktop app or CLI. Paste `host:port` or `[IPv6]:port` into **Address** to fill both fields.
+- **Check** tests remote proxies by requesting a connection to `1.1.1.1:443` through the proxy. Loopback checks stay on the PC. SOCKS5 checks also request `UDP ASSOCIATE`.
+- Save a separate login for each proxy type, host and port. The login dialog warns when credentials may travel over an unencrypted network.
+
+### Changed
+
+- Hostname lookups run in the background. When a name resolves to several addresses, easyproxy tries alternatives and keeps one IP for the session. Automatic routing retries at sign-in while the network or proxy starts.
+- Remote HTTP proxies are checked for reachability before routing starts. For proxies running on this PC, easyproxy still prevents selecting the proxy process itself.
+- For clients behind NAT, easyproxy lets a remote SOCKS5 server determine the client's UDP address. The relay can reply with a hostname or a separate IP. If it returns an unspecified address, easyproxy uses the proxy server's IP.
+- Updated English and Russian hints and error messages, the setup guide, CLI examples and both interface screenshots.
+
+### Tests
+
+- Added tests for pasting and validating addresses, falling back from IPv6 to IPv4, migrating settings and keeping saved logins separate. Network tests cover SOCKS5 relay replies, HTTP CONNECT and UDP round trips on a non-loopback interface.
 
 ### Upgrade
 
-- If you installed the optional Windows service with v0.1.1 or earlier, uninstall and reinstall it in **Settings** to enable remote proxies.
+- Existing loopback settings and saved logins carry over. If you installed the optional Windows service with v0.1.1 or earlier, stop routing and use **Settings → Windows service → Uninstall**, then **Install** from v0.1.2 to enable remote proxies.
 
 ## [0.1.1] - 2026-12-17
 
@@ -51,5 +65,6 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.1.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.2
 [0.1.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.1
 [0.1.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.0

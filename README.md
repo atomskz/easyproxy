@@ -24,9 +24,6 @@
 
 easyproxy is a Rust desktop app for **Windows 11 x64**. It routes selected apps through an existing **SOCKS5** or **HTTP CONNECT** server without changing each app's network settings. The server can run on your PC, on your LAN or on the internet.
 
-> [!NOTE]
-> Remote proxy support requires a build newer than v0.1.1. If your release only offers loopback addresses, see **Build from source** below.
-
 This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP CONNECT](#proxy-settings).
 
 1. Open the [latest release](https://github.com/atomskz/easyproxy/releases/latest) and download the Windows x64 ZIP under **Assets**. Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
