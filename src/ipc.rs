@@ -1,10 +1,8 @@
 //! Service-first local IPC. A one-shot elevated worker remains available
 //! for explicit manual starts on machines without the service.
-#[path = "service.rs"]
 pub mod service;
-#[path = "vault.rs"]
 pub mod vault;
-use easyproxy::{
+use crate::{
     divert::{
         account::Client,
         route::{Relay, Rules, Snapshot, TestScope},
@@ -25,7 +23,6 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::PathBuf,
     process, ptr,
     sync::{
         Arc,
@@ -49,37 +46,16 @@ use windows_sys::Win32::{
     },
     UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
 };
-const MAX: usize = 512 * 1024;
+const MAX_REQUEST: usize = 512 * 1024;
+// Replies also include recently disabled apps and 64-bit counters.
+const MAX_REPLY: usize = 2 * MAX_REQUEST;
+const TOO_LARGE: &str = "Слишком большой список приложений";
 #[derive(Serialize, Deserialize)]
-pub enum Command<T = AppRule> {
-    Start(Mode, SocketAddr, Vec<T>, Option<vault::Locked>),
-    Update(Vec<T>),
+pub enum Command {
+    Start(Mode, SocketAddr, Vec<AppRule>, Option<vault::Locked>),
+    Update(Vec<AppRule>),
     Poll,
     Stop,
-}
-impl Command {
-    // A v1 service only accepts paths. Never silently discard an active filter.
-    fn legacy(self) -> Result<Command<PathBuf>, Event> {
-        let paths = |rules: Vec<AppRule>| {
-            rules
-                .into_iter()
-                .map(|rule| rule.filter.is_default().then_some(rule.path))
-                .collect::<Option<Vec<_>>>()
-        };
-        Ok(match self {
-            Self::Start(mode, server, rules, auth) => Command::Start(
-                mode,
-                server,
-                paths(rules).ok_or_else(|| Event::Failed(service::UPGRADE.into()))?,
-                auth,
-            ),
-            Self::Update(rules) => Command::Update(
-                paths(rules).ok_or_else(|| Event::Rejected(service::UPGRADE.into()))?,
-            ),
-            Self::Poll => Command::Poll,
-            Self::Stop => Command::Stop,
-        })
-    }
 }
 #[derive(Serialize, Deserialize)]
 pub enum Event {
@@ -90,19 +66,35 @@ pub enum Event {
     Failed(String),
 }
 
-fn send(pipe: &mut File, message: &impl Serialize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(message)?;
-    if bytes.len() > MAX {
-        return Err(io::Error::other("Слишком большой список приложений"));
+fn write_frame(pipe: &mut impl Write, bytes: &[u8], limit: usize) -> io::Result<()> {
+    if bytes.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_LARGE));
     }
     pipe.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    pipe.write_all(&bytes)
+    pipe.write_all(bytes)
 }
-fn receive<T: DeserializeOwned>(pipe: &mut File) -> io::Result<T> {
+
+fn send(pipe: &mut File, event: &Event) -> io::Result<()> {
+    write_frame(pipe, &serde_json::to_vec(event)?, MAX_REPLY)
+}
+
+fn exchange(pipe: &mut (impl Read + Write), command: &Command) -> io::Result<Event> {
+    let bytes = serde_json::to_vec(command)?;
+    // Reject oversized edits before writing a partial request. The worker
+    // stays connected and continues to enforce the last accepted rules.
+    if bytes.len() > MAX_REQUEST && matches!(command, Command::Update(_)) {
+        return Ok(Event::Rejected(TOO_LARGE.into()));
+    }
+    write_frame(pipe, &bytes, MAX_REQUEST)
+        .map_err(|e| io::Error::other(format!("IPC write · {e}")))?;
+    receive(pipe, MAX_REPLY).map_err(|e| io::Error::other(format!("IPC read · {e}")))
+}
+
+fn receive<T: DeserializeOwned>(pipe: &mut impl Read, limit: usize) -> io::Result<T> {
     let mut n = [0; 4];
     pipe.read_exact(&mut n)?;
     let len = u32::from_le_bytes(n) as usize;
-    if len > MAX {
+    if len > limit {
         return Err(io::Error::other("Invalid local message"));
     }
     let mut bytes = vec![0; len];
@@ -120,6 +112,7 @@ fn elevate(arguments: &str) -> io::Result<OwnedHandle> {
     let params = wide(arguments);
     let verb = wide("runas");
     // All command lines here are fixed switches, a PID or a numeric SID.
+    // SAFETY: All command strings outlive the synchronous ShellExecuteExW call.
     unsafe {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -140,13 +133,14 @@ pub fn manage_service(install: bool) -> io::Result<()> {
     let cmd = if install {
         format!(
             "--install-service {}",
-            easyproxy::divert::account::current_sid()?
+            crate::divert::account::current_sid()?
         )
     } else {
         "--remove-service".into()
     };
     let child = elevate(&cmd)?;
     let mut code = 0;
+    // SAFETY: The process handle stays owned across both calls and code is writable.
     unsafe {
         if WaitForSingleObject(child.as_raw_handle(), u32::MAX) != 0
             || GetExitCodeProcess(child.as_raw_handle(), &mut code) == 0
@@ -162,6 +156,7 @@ pub fn manage_service(install: bool) -> io::Result<()> {
 fn launch() -> io::Result<File> {
     let pid = process::id();
     let pipe_name = wide(name(pid));
+    // SAFETY: The name lives through creation. File owns the pipe and child owns the process.
     unsafe {
         let h = CreateNamedPipeW(
             pipe_name.as_ptr(),
@@ -216,7 +211,7 @@ fn run_worker(
         if client.is_some() {
             service::await_message(pipe)?;
         }
-        receive(pipe)
+        receive(pipe, MAX_REQUEST)
     };
     let Command::Start(mode, server, paths, locked) = next(pipe)? else {
         return Err(io::Error::other("Expected start"));
@@ -298,24 +293,13 @@ impl Controller {
         let (tx, events) = mpsc::sync_channel(4);
         thread::spawn(move || {
             let run = || -> io::Result<()> {
-                let (mut pipe, legacy) = match service::connect(required)? {
-                    Some(connection) => connection,
-                    None => (launch()?, false),
+                let mut pipe = match service::connect(required)? {
+                    Some(pipe) => pipe,
+                    None => launch()?,
                 };
-                fn exchange(pipe: &mut File, cmd: &impl Serialize) -> io::Result<Event> {
-                    send(pipe, cmd).map_err(|e| io::Error::other(format!("IPC write · {e}")))?;
-                    receive(pipe).map_err(|e| io::Error::other(format!("IPC read · {e}")))
-                }
                 let mut command = start;
                 loop {
-                    let event = if legacy {
-                        match command.legacy() {
-                            Ok(cmd) => exchange(&mut pipe, &cmd)?,
-                            Err(reason) => reason,
-                        }
-                    } else {
-                        exchange(&mut pipe, &command)?
-                    };
+                    let event = exchange(&mut pipe, &command)?;
                     let done = matches!(event, Event::Failed(_) | Event::Stopped(_));
                     if matches!(event, Event::Sample(_)) {
                         if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(event) {
@@ -347,20 +331,50 @@ impl Controller {
 mod tests {
     use super::*;
 
+    use std::{io::Cursor, path::PathBuf};
+
     #[test]
-    fn ipc_carries_filters_and_legacy_services_never_drop_them() {
-        let server = "127.0.0.1:10808".parse().unwrap();
+    fn start_and_update_preserve_filters() -> io::Result<()> {
+        let server = Mode::Socks5.default_server();
         let mut rule = AppRule::from(PathBuf::from("a.exe"));
-        let start = |r| Command::Start(Mode::Socks5, server, vec![r], None);
-        assert!(
-            matches!(start(rule.clone()).legacy(), Ok(Command::Start(_,_,paths,_)) if paths == [rule.path.clone()])
-        );
         rule.filter.addresses.push("10.0.0.0/8".parse().unwrap());
-        let bytes = serde_json::to_vec(&start(rule.clone())).unwrap();
-        let cmd: Command = serde_json::from_slice(&bytes).unwrap();
-        assert!(matches!(&cmd, Command::Start(_,_,rules,_) if rules[0] == rule));
-        assert!(matches!(cmd.legacy(), Err(Event::Failed(msg)) if msg == service::UPGRADE));
-        let update = Command::Update(vec![rule]);
-        assert!(matches!(update.legacy(), Err(Event::Rejected(msg)) if msg == service::UPGRADE));
+        for command in [
+            Command::Start(Mode::Socks5, server, vec![rule.clone()], None),
+            Command::Update(vec![rule.clone()]),
+        ] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &serde_json::to_vec(&command)?, MAX_REQUEST)?;
+            let decoded: Command = receive(&mut wire.as_slice(), MAX_REQUEST)?;
+            match decoded {
+                Command::Start(_, _, rules, _) | Command::Update(rules) => {
+                    assert_eq!(rules, [rule.clone()])
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_edit_keeps_the_session_usable() {
+        let mut pipe = Cursor::new(Vec::new());
+        let command = Command::Update(vec![PathBuf::from("a".repeat(MAX_REQUEST)).into()]);
+        assert!(matches!(
+            exchange(&mut pipe, &command),
+            Ok(Event::Rejected(_))
+        ));
+        assert!(pipe.into_inner().is_empty());
+    }
+
+    #[test]
+    fn invalid_length_or_partial_message_is_rejected() {
+        assert!(receive::<Command>(&mut u32::MAX.to_le_bytes().as_slice(), MAX_REQUEST).is_err());
+        assert_eq!(
+            receive::<Command>(&mut &[5, 0, 0, 0, 1][..], MAX_REQUEST)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }

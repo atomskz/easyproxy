@@ -1,63 +1,23 @@
-//! Windows logon and notification-area integration, owned by the UI thread.
+//! Windows notification-area integration, owned by the UI thread.
 use super::{Mode, RoutingAction, State, Window, lang::translator};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, rc::Weak};
 use std::{
     io,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
 };
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, HWND, POINT},
-        System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
+        Foundation::{HWND, POINT},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
 
-fn startup_command(exe: &Path) -> io::Result<Vec<u16>> {
-    let command: Vec<_> = "\""
-        .encode_utf16()
-        .chain(exe.as_os_str().encode_wide())
-        .chain("\" --startup".encode_utf16())
-        .chain([0])
-        .collect();
-    if command.len() > 260 {
-        return Err(io::Error::other("startup path too long"));
-    }
-    Ok(command)
-}
-pub fn register(enabled: bool) -> io::Result<()> {
-    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    update_value(key, enabled)
-}
-fn update_value(key: windows_sys::core::PCWSTR, enabled: bool) -> io::Result<()> {
-    let name = w!("easyproxy");
-    // SAFETY: strings are nul-terminated. Set/delete only our per-user value.
-    let code = unsafe {
-        if enabled {
-            let command = startup_command(&std::env::current_exe()?)?;
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key,
-                name,
-                REG_SZ,
-                command.as_ptr().cast(),
-                (command.len() * 2) as u32,
-            )
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name)
-        }
-    };
-    if code == 0 || (!enabled && code == ERROR_FILE_NOT_FOUND) {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(code as i32))
-    }
-}
+mod startup;
+pub use startup::register;
 
 const CALLBACK: u32 = WM_APP + 187;
 const END_TRAY_START: u32 = WM_APP + 188;
@@ -67,6 +27,7 @@ const HOST_ID: usize = TRAY_ID + 1;
 const PROPERTY: *const u16 = w!("easyproxy.tray.1");
 fn taskbar_created() -> u32 {
     static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: The message name is a static nul-terminated string.
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
@@ -149,6 +110,7 @@ fn request(hwnd: HWND, status: TrayStatus) {
     });
     if queued {
         // Defer work until after TrackPopupMenu has unwound.
+        // SAFETY: The tray host receives an integer-only message with no borrowed payload.
         unsafe { PostMessageW(hwnd, ROUTING_REQUESTED, 0, 0) };
     }
 }
@@ -189,6 +151,7 @@ fn notify(hwnd: HWND, action: u32, status: TrayStatus) -> bool {
         ..Default::default()
     };
     if action == NIM_DELETE {
+        // SAFETY: The shell identifies the icon by the initialized window and ID fields.
         return unsafe { Shell_NotifyIconW(action, &data) != 0 };
     }
     let tip = format!("easyproxy · {}", status.tip());
@@ -201,8 +164,7 @@ fn notify(hwnd: HWND, action: u32, status: TrayStatus) -> bool {
         pixel.swap(0, 2);
     }
     let mask = vec![0u8; (icon.width.div_ceil(16) * 2 * icon.height) as usize];
-    // The shell copies the pixels synchronously. Keep the main window's
-    // blue icon independent and release every temporary tray HICON.
+    // SAFETY: The mask and BGRA data cover every pixel. The shell copies the icon synchronously.
     unsafe {
         let owned = CreateIcon(
             ptr::null_mut(),
@@ -268,6 +230,7 @@ fn show_close_notice(hwnd: HWND, english: bool) -> bool {
     for (out, ch) in data.szInfo.iter_mut().zip(text.encode_utf16()) {
         *out = ch;
     }
+    // SAFETY: The shell reads the fixed-size text buffers before returning.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
 }
 
@@ -293,6 +256,7 @@ fn main_window() -> HWND {
 
 fn restore(hwnd: HWND) {
     let main = main_window();
+    // SAFETY: Both windows belong to the UI thread, which owns the current tray state.
     unsafe {
         if main.is_null() {
             PostMessageW(hwnd, END_TRAY_START, 0, 0);
@@ -314,6 +278,7 @@ pub fn restore_existing(at_sign_in: bool) -> bool {
         1
     }
     let mut found: HWND = ptr::null_mut();
+    // SAFETY: visit runs synchronously and found is writable until enumeration ends.
     unsafe {
         EnumWindows(Some(visit), (&mut found as *mut HWND) as isize);
         if found.is_null() {
@@ -332,7 +297,7 @@ const EXIT: u32 = 3;
 
 fn create_menu(status: TrayStatus) -> HMENU {
     let tr = translator(status.english);
-    // AppendMenuW copies string items. No application data is passed to the OS.
+    // SAFETY: AppendMenuW copies each nul-terminated label while its buffer is live.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -388,6 +353,7 @@ fn select(hwnd: HWND, status: TrayStatus, action: u32) {
     match action {
         OPEN => restore(hwnd),
         ROUTING => request(hwnd, status),
+        // SAFETY: Only the UI thread removes its own subclass and posts integer messages.
         EXIT => unsafe {
             let main = main_window();
             if main.is_null() {
@@ -435,15 +401,19 @@ unsafe extern "system" fn main_proc(
 ) -> isize {
     if msg == WM_CLOSE {
         // Keep a visible control surface while the notification area is unavailable.
-        if unsafe { IsWindowVisible(hwnd) } != 0 && ensure_icon() {
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-            if unsafe { IsWindowVisible(hwnd) } == 0 {
-                first_close();
+        // SAFETY: This callback runs on the thread owning the live main window.
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 && ensure_icon() {
+                ShowWindow(hwnd, SW_HIDE);
+                if IsWindowVisible(hwnd) == 0 {
+                    first_close();
+                }
             }
         }
         return 0;
     }
     if msg == WM_NCDESTROY {
+        // SAFETY: Remove the exact callback and ID used when attaching this window.
         unsafe { RemoveWindowSubclass(hwnd, Some(main_proc), TRAY_ID) };
         TRAY.with_borrow_mut(|slot| {
             if let Some(t) = slot {
@@ -451,6 +421,7 @@ unsafe extern "system" fn main_proc(
             }
         });
     }
+    // SAFETY: Forward the original callback parameters while the subclass chain is active.
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
@@ -469,6 +440,7 @@ unsafe extern "system" fn handle(
             ensure_icon();
             let main = main_window();
             if main.is_null()
+                // SAFETY: The tray host and main window share this UI thread.
                 || (msg == WM_TIMER && unsafe { IsWindowVisible(main) != 0 && IsIconic(main) == 0 })
             {
                 return 0;
@@ -506,6 +478,7 @@ unsafe extern "system" fn handle(
         }
         _ => {}
     }
+    // SAFETY: Forward the original callback parameters while the subclass chain is active.
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
@@ -530,6 +503,7 @@ impl Desktop {
         if TRAY.with_borrow(Option::is_some) {
             return Err(io::Error::other("cannot install tray handler"));
         }
+        // SAFETY: STATIC is a system class. The UI thread takes ownership of the new host.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -549,11 +523,13 @@ impl Desktop {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: The host was created on this thread. The callback and property name are static.
         if unsafe {
             SetWindowSubclass(hwnd, Some(handle), TRAY_ID, 0) == 0
                 || SetPropW(hwnd, PROPERTY, HOST_ID as *mut _) == 0
                 || SetTimer(hwnd, TRAY_ID, 200, None) == 0
         } {
+            // SAFETY: Registration failed before ownership was transferred to Desktop.
             unsafe { DestroyWindow(hwnd) };
             return Err(io::Error::other("cannot install tray handler"));
         }
@@ -585,6 +561,7 @@ impl Desktop {
             _ => return Err(io::Error::other("cannot install tray handler")),
         };
         self.ensure_host(status)?;
+        // SAFETY: eframe provided this thread's live Win32 window. The subclass uses no raw state.
         if unsafe { SetWindowSubclass(main, Some(main_proc), TRAY_ID, 0) } == 0 {
             return Err(io::Error::other("cannot install tray handler"));
         }
@@ -603,6 +580,7 @@ impl Desktop {
     ) -> io::Result<TrayAction> {
         let hwnd = self.ensure_host(tick())?;
         let start = std::time::Instant::now();
+        // SAFETY: Only messages obtained by GetMessageW on this thread are dispatched.
         unsafe {
             let mut msg = MSG::default();
             loop {
@@ -647,10 +625,12 @@ impl Drop for Desktop {
         }
         if let Some(tray) = TRAY.take() {
             if !tray.main.is_null() {
+                // SAFETY: The UI thread detaches its original callback before releasing the tray state.
                 unsafe { RemoveWindowSubclass(tray.main, Some(main_proc), TRAY_ID) };
             }
             notify(self.host, NIM_DELETE, tray.status);
         }
+        // SAFETY: The host belongs to this Desktop and is destroyed once, on its creating thread.
         unsafe {
             KillTimer(self.host, TRAY_ID);
             RemovePropW(self.host, PROPERTY);
@@ -660,7 +640,6 @@ impl Drop for Desktop {
     }
 }
 #[cfg(test)]
-#[path = "tray_tests.rs"]
 mod tray_tests;
 
 #[cfg(test)]
@@ -673,6 +652,7 @@ mod tests {
         unsafe extern "system" fn find(hwnd: HWND, out: isize) -> i32 {
             if current(hwnd).is_some() {
                 // EnumThreadWindows is synchronous and only visits this test's thread.
+                // SAFETY: EnumThreadWindows passes the writable HWND provided by the test below.
                 unsafe { *(out as *mut HWND) = hwnd };
                 return 0;
             }
@@ -691,6 +671,7 @@ mod tests {
             let result = desktop.run_in_tray(|| {
                 ticks += 1;
                 assert!(ticks < 30, "tray callback did not terminate the loop");
+                // SAFETY: Enumeration is synchronous and the output slot outlives the callback.
                 unsafe {
                     EnumThreadWindows(
                         GetCurrentThreadId(),
@@ -717,80 +698,9 @@ mod tests {
             assert!(!hwnd.is_null());
             assert_eq!(current(hwnd), Some(status));
             drop(desktop);
+            // SAFETY: IsWindow checks the numeric handle after its owner has been dropped.
             assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         }
         Ok(())
-    }
-
-    #[test]
-    fn run_value_quotes_the_binary_and_passes_only_the_startup_flag() {
-        let cmd = startup_command(Path::new(r"C:\Program Files\Тест\easyproxy-gui.exe")).unwrap();
-        assert_eq!(
-            String::from_utf16(&cmd).unwrap(),
-            "\"C:\\Program Files\\Тест\\easyproxy-gui.exe\" --startup\0"
-        );
-    }
-
-    #[test]
-    #[ignore = "Uses a disposable, volatile registry key, never the Run key"]
-    fn round_trip_in_temporary_registry_key() -> io::Result<()> {
-        use windows_sys::Win32::System::Registry::*;
-        let path: Vec<_> = format!("Software\\easyproxy-test-{}\0", std::process::id())
-            .encode_utf16()
-            .collect();
-        let mut handle = ptr::null_mut();
-        let mut disposition = 0;
-        // SAFETY: the test proceeds only if its own unique subkey was just created.
-        unsafe {
-            let rc = RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                path.as_ptr(),
-                0,
-                ptr::null(),
-                REG_OPTION_VOLATILE,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
-                ptr::null(),
-                &mut handle,
-                &mut disposition,
-            );
-            assert_eq!(rc, 0);
-            RegCloseKey(handle);
-            assert_eq!(disposition, REG_CREATED_NEW_KEY);
-            let result = (|| -> io::Result<()> {
-                update_value(path.as_ptr(), true)?;
-                let mut buf = [0u16; 260];
-                let mut bytes = size_of_val(&buf) as u32;
-                let rc = RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    path.as_ptr(),
-                    w!("easyproxy"),
-                    RRF_RT_REG_SZ,
-                    ptr::null_mut(),
-                    buf.as_mut_ptr().cast(),
-                    &mut bytes,
-                );
-                if rc != 0
-                    || buf[..bytes as usize / 2] != startup_command(&std::env::current_exe()?)?
-                {
-                    return Err(io::Error::other("unexpected startup command"));
-                }
-                update_value(path.as_ptr(), false)?;
-                let rc = RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    path.as_ptr(),
-                    w!("easyproxy"),
-                    RRF_RT_REG_SZ,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut bytes,
-                );
-                if rc != ERROR_FILE_NOT_FOUND {
-                    return Err(io::Error::other("value still present"));
-                }
-                Ok(())
-            })();
-            assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, path.as_ptr()), 0);
-            result
-        }
     }
 }

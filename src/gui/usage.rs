@@ -1,0 +1,130 @@
+//! Per-application traffic samples and the last 60 throughput readings.
+use easyproxy::divert::route::{Snapshot, same_exe};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Default, Clone, Copy)]
+struct Reading {
+    rate: [f64; 2],
+    total: [u64; 2],
+}
+
+#[derive(Default)]
+pub(super) struct Usage {
+    readings: HashMap<PathBuf, Reading>,
+    pub(super) errors: u64,
+    pub(super) blocked: u64,
+    pub(super) unknown: u64,
+    pub(super) total: [u64; 2],
+    pub(super) speed: [f64; 2],
+    pub(super) recent: VecDeque<[f64; 2]>,
+    last: Option<Instant>,
+}
+impl Usage {
+    pub(super) fn sample(&mut self, s: Snapshot, now: Instant) {
+        let dt = self
+            .last
+            .map_or(0.5, |then| now.duration_since(then).as_secs_f64().max(0.01));
+        self.unknown = s.unknown;
+        self.blocked = s.blocked;
+        self.errors = s.errors;
+        self.total = s.archived;
+        self.speed = [0.; 2];
+        let mut current = HashMap::with_capacity(s.apps.len());
+        for entry in s.apps {
+            let prev = self.reading(&entry.path);
+            let total = [entry.rx, entry.tx];
+            let rate = std::array::from_fn(|i| total[i].saturating_sub(prev.total[i]) as f64 / dt);
+            current.insert(entry.path, Reading { rate, total });
+            for i in 0..2 {
+                self.total[i] += total[i];
+                self.speed[i] += rate[i];
+            }
+        }
+        self.readings = current;
+        if self.recent.len() >= 60 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(self.speed);
+        self.last = Some(now);
+    }
+    fn reading(&self, path: &Path) -> Reading {
+        // Paths normally stay identical between polls. A re-added rule may
+        // change capitalization but still refer to the same executable.
+        self.readings
+            .get(path)
+            .or_else(|| {
+                self.readings
+                    .iter()
+                    .find(|(p, _)| same_exe(p, path))
+                    .map(|(_, r)| r)
+            })
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn for_app(&self, path: &Path) -> ([f64; 2], [u64; 2]) {
+        let reading = self.reading(path);
+        (reading.rate, reading.total)
+    }
+    pub(super) fn idle(&mut self) {
+        self.speed = [0.; 2];
+        for reading in self.readings.values_mut() {
+            reading.rate = [0.; 2];
+        }
+        self.last = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easyproxy::divert::route::Traffic;
+    use std::time::Duration;
+    #[test]
+    fn totals_and_speed_are_per_application() {
+        let mut u = Usage::default();
+        let now = Instant::now();
+        let data = |rx, tx| Snapshot {
+            apps: vec![
+                Traffic {
+                    path: "a".into(),
+                    rx,
+                    tx,
+                },
+                Traffic {
+                    path: "b".into(),
+                    rx: 1,
+                    tx: 2,
+                },
+            ],
+            ..Default::default()
+        };
+        u.sample(data(32, 10), now);
+        u.sample(data(72, 20), now + Duration::from_secs(2));
+        assert_eq!(u.for_app(Path::new("a")), ([20., 5.], [72, 20]));
+        assert_eq!(u.total, [73, 22]);
+        assert_eq!(u.speed, [20., 5.]);
+        u.idle();
+        assert_eq!(u.total, [73, 22]);
+        assert_eq!(u.speed, [0.; 2]);
+        assert_eq!(u.for_app(Path::new("A")), ([0., 0.], [72, 20]));
+    }
+
+    #[test]
+    fn archived_traffic_counts_towards_totals_but_not_current_speed() {
+        let mut usage = Usage::default();
+        usage.sample(
+            Snapshot {
+                archived: [120, 45],
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(usage.total, [120, 45]);
+        assert_eq!(usage.speed, [0.; 2]);
+    }
+}

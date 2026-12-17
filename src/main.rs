@@ -75,6 +75,7 @@ fn bench_command(args: &[String]) -> Result<(), Box<dyn Error>> {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--help" | "-h") if args.len() == 1 => println!("{USAGE}"),
         #[cfg(windows)]
         None | Some("gui") if args.len() <= 1 => {
             std::process::Command::new(env::current_exe()?.with_file_name("easyproxy-gui.exe"))
@@ -122,14 +123,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !(1..=3600).contains(&seconds) {
                 return Err("Duration must be 1..=3600 seconds".into());
             }
-            let server = args
-                .get(pos + 1)
-                .map_or(
-                    mode.unwrap_or(tunnel::Mode::Socks5).default_server(),
-                    String::as_str,
-                )
-                .parse::<Endpoint>()?
-                .select()?;
+            let server = mode
+                .unwrap_or(tunnel::Mode::Socks5)
+                .resolve_server(args.get(pos + 1).map(String::as_str))?;
             if let Some(mode) = mode {
                 let relay =
                     divert::tcp::Relay::start(std::path::absolute(path)?, mode, server, None)?;

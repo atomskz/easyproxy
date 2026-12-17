@@ -97,7 +97,7 @@ fn phase(mode: Mode, selected: [bool; 2], change: Change, out: &mut String) -> i
             names.push(NAMES[i]);
         }
     }
-    let server = mode.default_server().parse().unwrap();
+    let server = mode.default_server();
     out.push_str(&format!(
         "\n{mode:?} server={server} selected={}\n",
         names.join("+")
@@ -169,7 +169,7 @@ fn phase(mode: Mode, selected: [bool; 2], change: Change, out: &mut String) -> i
             relay.update_rules(filtered(true))?;
             out.push_str("Live filter change on the same UDP sockets and new TCP connections\n");
         } else if swap && round == 1 {
-            relay.update(vec![rule(&children[1].0)])?;
+            relay.update_rules(vec![rule(&children[1].0).into()])?;
             out.push_str("Live update Rust -> PowerShell, same processes, UDP sockets and relay\n");
         }
         for (_, child) in &mut children {

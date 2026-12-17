@@ -40,15 +40,19 @@ pub fn processes() -> io::Result<Vec<PathBuf>> {
         CloseHandle(snap);
     }
     let own = std::env::current_exe()?;
-    let mut paths: Vec<_> = ids
+    let paths: Vec<_> = ids
         .into_iter()
         .filter_map(user_process)
         .filter(|p| !same_exe(p, &own))
         .collect();
-    paths.sort_unstable();
+    Ok(unique_processes(paths))
+}
+
+fn unique_processes(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
     paths.dedup_by(|a, b| same_exe(a, b));
     paths.sort_by_cached_key(|p| name(p).to_lowercase());
-    Ok(paths)
+    paths
 }
 pub fn monitor() -> Receiver<io::Result<Vec<PathBuf>>> {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -123,5 +127,25 @@ pub fn icon(path: &Path) -> Option<egui::ColorImage> {
         DeleteDC(dc);
         DestroyIcon(icon);
         result
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn process_paths_with_different_casing_are_deduplicated() {
+        let paths = unique_processes(vec![
+            r"C:\Test\App.exe".into(),
+            r"C:\Tools\App.exe".into(),
+            r"c:\test\APP.EXE".into(),
+            r"C:\Игры\Тест.exe".into(),
+            r"c:\игры\тест.exe".into(),
+        ]);
+        assert_eq!(paths.len(), 3);
+        assert!(
+            paths
+                .iter()
+                .any(|p| same_exe(p, Path::new(r"C:\Tools\App.exe")))
+        );
     }
 }

@@ -1,68 +1,26 @@
 use super::{
-    Address, lookup,
+    Address, Owner,
+    account::same_user,
+    lookup,
     route::{Grant, Rules},
 };
-use crate::{bench::Owner, flow::Flow};
+use crate::flow::Flow;
 use std::sync::Arc;
 use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    ptr,
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
+    Foundation::ERROR_INSUFFICIENT_BUFFER,
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
         MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
         TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     },
-    Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
-    System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
 };
-
-fn token_user(pid: u32) -> Option<Box<[usize; 128]>> {
-    // SAFETY: TokenUser with its SID fits into aligned, stable storage. Both
-    // handles are closed here, and the SID pointer lives only in this box.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let mut token = ptr::null_mut();
-        let ok = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-        CloseHandle(process);
-        if ok == 0 {
-            return None;
-        }
-        let mut buf = Box::new([0usize; 128]);
-        let mut n = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            size_of_val(&*buf) as u32,
-            &mut n,
-        );
-        CloseHandle(token);
-        (ok != 0).then_some(buf)
-    }
-}
-
-pub(super) fn same_user(pid: u32) -> bool {
-    let (Some(a), Some(b)) = (token_user(std::process::id()), token_user(pid)) else {
-        return false;
-    };
-    // SAFETY: both buffers are initialized by GetTokenInformation above.
-    unsafe {
-        EqualSid(
-            (*a.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-            (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-        ) != 0
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Table {

@@ -13,7 +13,8 @@ pub fn dns_query(id: u16) -> Vec<u8> {
 }
 
 pub fn valid_dns(query: &[u8], r: &[u8]) -> bool {
-    r.len() > query.len()
+    query.len() >= 12
+        && r.len() > query.len()
         && r[..2] == query[..2]
         && r[2] & 0xfa == 0x80
         && r[3] & 15 == 0
@@ -29,7 +30,8 @@ pub(crate) fn stun_request(id: u128) -> Vec<u8> {
 }
 
 pub(crate) fn valid_stun(query: &[u8], r: &[u8]) -> bool {
-    if r.len() < 20
+    if query.len() < 20
+        || r.len() < 20
         || r[..2] != [1, 1]
         || r[4..20] != query[4..20]
         || u16::from_be_bytes([r[2], r[3]]) as usize != r.len() - 20
@@ -141,6 +143,21 @@ pub fn run(server: SocketAddr, n: usize, separate: bool, reverse: bool) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn truncated_queries_and_responses_do_not_panic() {
+        let reply = [1; 32];
+        for n in 0..12 {
+            assert!(!valid_dns(&reply[..n], &reply));
+            assert!(!valid_dns(&dns_query(42), &reply[..n]));
+        }
+        let mut response = [0; 20];
+        response[0..2].copy_from_slice(&[1, 1]);
+        for n in 0..20 {
+            assert!(!valid_stun(&reply[..n], &response));
+            assert!(!valid_stun(&reply, &response[..n]));
+        }
+    }
+
     #[test]
     fn stun_rejects_mismatched_truncated_or_empty_responses() {
         let q = stun_request(3);

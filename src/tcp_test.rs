@@ -272,7 +272,7 @@ fn phase(mode: Mode, selected: usize, deny: bool, out: &mut String) -> io::Resul
     };
     let server = match &mock {
         Some(s) => s.local_addr()?,
-        None => mode.default_server().parse().unwrap(),
+        None => mode.default_server(),
     };
     let selected_name = ["Rust", "PowerShell"][selected];
     out.push_str(&format!(

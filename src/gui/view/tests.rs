@@ -32,7 +32,7 @@ fn address_field_splits_pasted_endpoints_and_locks_while_routing() {
     ] {
         let ctx = Context::default();
         fonts(&ctx);
-        let mut app = Window::new(Config::default(), None, false);
+        let mut app = Window::new(Config::default(), false);
         app.config.host.clear();
         let render = |app: &mut Window, events| {
             let input = RawInput {
@@ -57,7 +57,7 @@ fn address_field_splits_pasted_endpoints_and_locks_while_routing() {
 fn open(dialog: Dialog) -> (Context, Window, Rect) {
     let ctx = Context::default();
     fonts(&ctx);
-    let mut app = Window::new(Config::default(), None, false);
+    let mut app = Window::new(Config::default(), false);
     app.config.apps.push(Item {
         path: "example.exe".into(),
         enabled: true,
@@ -165,7 +165,7 @@ fn remove_from_bottom_right_never_reuses_the_deleted_index() {
     let remove = rect.right_bottom() - vec2(55., 36.);
     frame(&ctx, &mut app, 1., click(remove));
     assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
-    app.config = app.pending.take().unwrap();
+    app.config.apps = app.pending.take().unwrap();
     assert!(app.config.apps.is_empty());
     assert!(app.dialog.is_none());
     frame(&ctx, &mut app, 1.02, click(remove));
@@ -292,7 +292,7 @@ fn live_filter_editor_validates_pending_changes_before_dispatch() {
     assert!(filter.bypass_private);
     assert_eq!(filter.mode, FilterMode::Include);
     assert_eq!(filter.addresses[0].to_string(), "203.0.113.0/24");
-    assert_eq!(app.pending.as_ref().unwrap().apps[0].filter, *filter);
+    assert_eq!(app.pending.as_ref().unwrap()[0].filter, *filter);
 }
 
 #[test]

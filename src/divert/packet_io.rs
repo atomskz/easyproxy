@@ -54,7 +54,13 @@ impl Handle {
                 }
                 return Err(err);
             }
-            handle(addr, &packet[..len as usize]);
+            let payload = packet.get(..len as usize).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid WinDivert packet length",
+                )
+            })?;
+            handle(addr, payload);
         }
     }
 
@@ -76,7 +82,7 @@ impl Handle {
 pub(super) struct Listener {
     handle: Arc<Handle>,
     stopped: bool,
-    pub(super) worker: Option<JoinHandle<io::Result<()>>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
 }
 impl Listener {
     pub(super) fn start(

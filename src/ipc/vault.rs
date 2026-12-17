@@ -1,5 +1,5 @@
 //! Profile-bound Windows DPAPI. Only ciphertext goes into JSON and the IPC channel.
-use easyproxy::{socks::Credentials, tunnel::Mode};
+use crate::{socks::Credentials, tunnel::Mode};
 use serde::{Deserialize, Serialize};
 use std::{io, ptr};
 use windows_sys::Win32::{

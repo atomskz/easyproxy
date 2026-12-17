@@ -42,7 +42,7 @@ fn token(pid: u32, access: u32) -> io::Result<OwnedHandle> {
 fn number(token: HANDLE, field: TOKEN_INFORMATION_CLASS) -> io::Result<u32> {
     let mut result = 0u32;
     let mut size = 0;
-    // TokenSessionId and TOKEN_ELEVATION each contain one DWORD.
+    // SAFETY: The only requested classes are TokenSessionId and TokenElevation, both DWORDs.
     unsafe {
         checked(GetTokenInformation(
             token,
@@ -82,6 +82,21 @@ fn sid(token: HANDLE) -> io::Result<String> {
 }
 pub fn current_sid() -> io::Result<String> {
     sid(token(std::process::id(), TOKEN_QUERY)?.as_raw_handle())
+}
+
+pub(super) fn same_user(pid: u32) -> bool {
+    // The process token is stable. Only cache a successful lookup, never
+    // cache a target PID because Windows may reuse it between scans.
+    static USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if USER.get().is_none() {
+        let Ok(user) = current_sid() else {
+            return false;
+        };
+        let _ = USER.set(user);
+    }
+    token(pid, TOKEN_QUERY)
+        .and_then(|t| sid(t.as_raw_handle()))
+        .is_ok_and(|user| USER.get() == Some(&user))
 }
 
 pub struct Client {
@@ -125,11 +140,13 @@ impl Client {
         struct Revert;
         impl Drop for Revert {
             fn drop(&mut self) {
+                // SAFETY: This guard runs on the thread that successfully impersonated the client.
                 if unsafe { RevertToSelf() } == 0 {
                     std::process::abort();
                 }
             }
         }
+        // SAFETY: Client owns the token throughout impersonation and the guard restores this thread.
         unsafe {
             checked(ImpersonateLoggedOnUser(self.token.as_raw_handle()))?;
         }

@@ -1,15 +1,12 @@
 //! Explicit opt-in integration test of the window's real UAC and IPC path.
 //! --with-driver uses two idle ports. --with-service uses the installed
 //! service's regular capture, selecting only the test build's executables.
-#[allow(dead_code, unused_imports)]
-#[path = "../src/gui/ipc.rs"]
-mod ipc;
+use easyproxy::ipc::{self, Command, Controller, Event};
 use easyproxy::{
     divert::route::TestScope,
     filter::{AppRule, FilterMode},
     tunnel::Mode,
 };
-use ipc::{Command, Controller, Event};
 use std::io::{Read, Write};
 use std::{
     env,
@@ -29,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let session = Controller::spawn(
                 Command::Start(
                     Mode::Socks5,
-                    Mode::Socks5.default_server().parse()?,
+                    Mode::Socks5.default_server(),
                     vec![PathBuf::from(env!("CARGO_BIN_EXE_easyproxy")).into()],
                     None,
                 ),
@@ -59,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(test @ ("--with-driver" | "--with-service")) => {
             if test == "--with-service" {
                 assert_eq!(
+                    // SAFETY: IsUserAnAdmin queries the calling thread without pointer arguments.
                     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() },
                     0,
                     "run this test without elevation"
@@ -113,8 +111,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     event => Ok(event),
                 }
             };
-            assert!(matches!(next()?, Event::Applied(s) if s.apps.len()==1));
-            assert!(matches!(next()?, Event::Sample(s) if s.apps[0].path==paths[0]));
+            let response = || loop {
+                match next()? {
+                    Event::Sample(_) => continue,
+                    reply => return Ok::<_, Box<dyn std::error::Error>>(reply),
+                }
+            };
+            assert!(matches!(response()?, Event::Applied(s) if s.apps.len()==1));
+            assert!(
+                matches!(next()?, Event::Sample(s) if s.apps.len()==1 && s.apps[0].path==paths[0])
+            );
             fixture.join().unwrap()?;
             if test == "--with-service" {
                 assert!(
@@ -124,42 +130,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 session
                     .commands
                     .send(Command::Update(vec![env::current_exe()?.into()]))?;
-                loop {
-                    match next()? {
-                        Event::Sample(_) => continue,
-                        Event::Rejected(_) => break,
-                        _ => return Err("unexpected self rule".into()),
-                    }
-                }
+                assert!(matches!(response()?, Event::Rejected(_)));
                 println!("PASS rejected concurrent controller and client self-rule");
             }
             session.commands.send(Command::Update(vec![]))?;
-            loop {
-                match next()? {
-                    Event::Sample(_) => continue,
-                    Event::Rejected(_) => break,
-                    _ => return Err("unexpected empty update result".into()),
-                }
-            }
+            assert!(matches!(response()?, Event::Rejected(_)));
+            session.commands.send(Command::Update(vec![
+                PathBuf::from("a".repeat(512 * 1024)).into(),
+            ]))?;
+            assert!(matches!(response()?, Event::Rejected(_)));
             let mut second = AppRule::from(paths[1].clone());
             second.filter.mode = FilterMode::Include;
             session
                 .commands
                 .send(Command::Update(vec![second.clone()]))?;
-            loop {
-                match next()? {
-                    Event::Sample(_) => continue,
-                    Event::Rejected(err) if err.contains("at least one address") => break,
-                    _ => return Err("empty include list must be rejected".into()),
-                }
-            }
+            assert!(
+                matches!(response()?, Event::Rejected(err) if err.contains("at least one address"))
+            );
             second.filter.addresses.push("192.0.2.0/24".parse()?);
             session.commands.send(Command::Update(vec![second]))?;
-            assert!(
-                matches!(next()?, Event::Applied(s) if s.apps.len()==2 && s.apps[1].path==paths[1])
-            );
+            // The active rule comes first, followed by the retired app's meter.
+            let Event::Applied(s) = response()? else {
+                return Err("expected filtered update to succeed".into());
+            };
+            assert_eq!(s.apps.len(), 2);
+            assert_eq!(s.apps[0].path, paths[1]);
+            assert_eq!(s.apps[1].path, paths[0]);
             session.commands.send(Command::Stop)?;
-            assert!(matches!(next()?, Event::Stopped(s) if s.errors==0 && s.apps.len()==2));
+            assert!(matches!(response()?, Event::Stopped(s) if s.errors==0 && s.apps.len()==2));
             println!(
                 "PASS GUI IPC: DPAPI / SOCKS5 authentication / Start / Poll / empty filters rejected / filtered Update / Stop"
             );
@@ -172,12 +170,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 fn traffic() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::{Command as Process, Stdio};
+    // SAFETY: IsUserAnAdmin queries the calling thread without pointer arguments.
     assert_eq!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() }, 0);
     let path = PathBuf::from(env!("CARGO_BIN_EXE_easyproxy"));
     let session = Controller::spawn(
         Command::Start(
             Mode::Socks5,
-            Mode::Socks5.default_server().parse()?,
+            Mode::Socks5.default_server(),
             vec![path.clone().into()],
             None,
         ),

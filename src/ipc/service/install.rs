@@ -1,6 +1,6 @@
 //! Elevated install/uninstall. Never register an executable in the build tree.
-use super::{Handle, NAME, PROTOCOL, Security, State, status, valid_sid, wide};
-use sha2::{Digest, Sha256};
+use super::{Handle, NAME, SERVICE_ARG, Security, State, status, valid_sid, wide};
+use crate::vendor::{self, DIR as VENDOR, FILES};
 use std::{
     env,
     ffi::OsString,
@@ -20,12 +20,11 @@ use windows_sys::{
     core::w,
 };
 
-const VENDOR: &str = r"vendor\WinDivert-2.2.2-A";
 const IMAGE: &str = r"bin\easyproxy-service.exe";
 const DIRS: [&str; 4] = ["bin", "vendor", VENDOR, r"vendor\WinDivert-2.2.2-A\x64"];
-const FILES: [&str; 3] = [r"x64\WinDivert.dll", r"x64\WinDivert64.sys", "LICENSE"];
 fn root() -> io::Result<PathBuf> {
     // Resolve the machine Program Files location independently of user environment variables.
+    // SAFETY: The shell returns a nul-terminated string owned by the caller via CoTaskMem.
     unsafe {
         let mut path = ptr::null_mut();
         if SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, ptr::null_mut(), &mut path) < 0 {
@@ -41,7 +40,7 @@ fn root() -> io::Result<PathBuf> {
     }
 }
 fn command(dir: &Path, sid: &str) -> String {
-    format!("\"{}\" {PROTOCOL} {sid}", dir.join(IMAGE).display())
+    format!("\"{}\" {SERVICE_ARG} {sid}", dir.join(IMAGE).display())
 }
 fn put(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create_new(dest)?;
@@ -53,21 +52,10 @@ fn stage(dir: &Path) -> io::Result<()> {
         fs::create_dir(dir.join(d))?;
     }
     let exe = env::current_exe()?;
-    let source = exe.parent().unwrap().join("..").join(VENDOR);
+    let source = vendor::directory(&exe)?;
     for f in FILES {
         let bytes = fs::read(source.join(f))?;
-        let expected = match f {
-            r"x64\WinDivert.dll" => {
-                Some("c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2")
-            }
-            r"x64\WinDivert64.sys" => {
-                Some("8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2")
-            }
-            _ => None,
-        };
-        if expected.is_some_and(|s| format!("{:x}", Sha256::digest(&bytes)) != s) {
-            return Err(io::Error::other("WinDivert file hash mismatch"));
-        }
+        vendor::verify(f, &bytes)?;
         put(&dir.join(VENDOR).join(f), &bytes)?;
     }
     put(&dir.join(IMAGE), &fs::read(exe)?)
@@ -131,6 +119,7 @@ fn wait(service: &Handle, state: u32) -> io::Result<()> {
 fn stop_and_delete(service: &Handle) -> io::Result<()> {
     let state = service.query()?.dwCurrentState;
     if !matches!(state, SERVICE_STOPPED | SERVICE_STOP_PENDING)
+        // SAFETY: The handle has stop access and the status buffer is writable for the call.
         && unsafe {
             ControlService(
                 service.0,
@@ -142,6 +131,7 @@ fn stop_and_delete(service: &Handle) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     wait(service, SERVICE_STOPPED)?;
+    // SAFETY: The stopped service handle was opened with DELETE access.
     if unsafe { DeleteService(service.0) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -150,6 +140,7 @@ fn stop_and_delete(service: &Handle) -> io::Result<()> {
 fn create(dir: &Path, sid: &str) -> io::Result<()> {
     let manager = Handle::manager(SC_MANAGER_CREATE_SERVICE)?;
     let cmd = wide(command(dir, sid));
+    // SAFETY: All strings are nul-terminated. SCM copies the command before returning.
     let service = Handle::wrap(unsafe {
         CreateServiceW(
             manager.0,
@@ -167,6 +158,7 @@ fn create(dir: &Path, sid: &str) -> io::Result<()> {
             ptr::null(),
         )
     })?;
+    // SAFETY: The service has start access and no argument vector is supplied.
     let result = if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -188,6 +180,7 @@ pub fn install(sid: &str) -> io::Result<()> {
     // Refuse to repurpose any existing directory. Create destination files
     // with an inherited protected ACL, rather than copying the build ACL.
     let acl = Security::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
+    // SAFETY: Both the path and the descriptor referenced by the attributes remain live.
     if unsafe { CreateDirectoryW(wide(&dir).as_ptr(), &acl.attributes()) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -204,11 +197,15 @@ pub fn remove() -> io::Result<()> {
     let mut needed = 0;
     let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     // Only remove the service registered with our exact, quoted Program Files path.
+    // SAFETY: The aligned buffer owns the configuration and its strings until the check ends.
     unsafe {
         if QueryServiceConfigW(service.0, config, size_of_val(&buf) as u32, &mut needed) == 0 {
             return Err(io::Error::last_os_error());
         }
         let image = (*config).lpBinaryPathName;
+        if image.is_null() {
+            return Err(io::Error::other("missing service executable"));
+        }
         let mut len = 0;
         while *image.add(len) != 0 {
             len += 1;
@@ -224,4 +221,29 @@ pub fn remove() -> io::Result<()> {
     stop_and_delete(&service)?;
     drop(service);
     cleanup(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the verified WinDivert package from scripts/prepare.ps1"]
+    fn stages_and_removes_only_test_service_files() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("easyproxy-stage-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = stage(&dir).and_then(|()| {
+            assert_eq!(
+                fs::metadata(dir.join(IMAGE))?.len(),
+                fs::metadata(env::current_exe()?)?.len()
+            );
+            for name in FILES {
+                vendor::verify(name, &fs::read(dir.join(VENDOR).join(name))?)?;
+            }
+            Ok(())
+        });
+        cleanup(&dir)?;
+        assert!(!dir.exists());
+        result
+    }
 }

@@ -1,7 +1,7 @@
 //! Single local client. The service is idle at boot. No capture until Start.
-use super::super::{Event, MAX, run_worker, send};
+use super::super::{Event, MAX_REPLY, MAX_REQUEST, run_worker, send};
 use super::{NAME, PIPE, Security, valid_sid, wide};
-use easyproxy::divert::account::Client;
+use crate::divert::account::Client;
 use std::{
     fs::File,
     io,
@@ -47,6 +47,7 @@ fn report(state: u32, err: u32) {
         },
         ..Default::default()
     };
+    // SAFETY: The SCM handle is published before reporting and s lives through the call.
     unsafe {
         SetServiceStatus(STATUS.load(Ordering::Acquire), &s);
     }
@@ -58,6 +59,7 @@ unsafe extern "system" fn control(code: u32) {
     }
 }
 unsafe extern "system" fn main_service(_: u32, _: *mut *mut u16) {
+    // SAFETY: Static service name and handler remain valid for the dispatcher lifetime.
     let h = unsafe { RegisterServiceCtrlHandlerW(NAME, Some(control)) };
     if h.is_null() {
         return;
@@ -78,6 +80,7 @@ pub fn dispatch() -> io::Result<()> {
         },
         SERVICE_TABLE_ENTRYW::default(),
     ];
+    // SAFETY: The null-terminated table stays on this stack until the dispatcher returns.
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -92,6 +95,7 @@ fn serve() -> io::Result<()> {
     let h = pipe.as_raw_handle();
     report(SERVICE_RUNNING, 0);
     while !STOP.load(Ordering::Acquire) {
+        // SAFETY: File owns a synchronous server pipe, so no OVERLAPPED pointer is required.
         if unsafe { ConnectNamedPipe(h, ptr::null_mut()) } == 0 {
             let error = io::Error::last_os_error();
             match error.raw_os_error().unwrap_or(0) as u32 {
@@ -110,11 +114,13 @@ fn serve() -> io::Result<()> {
                     {
                         thread::sleep(Duration::from_millis(10));
                     }
+                    // SAFETY: No reads remain pending on this server instance after run_worker returns.
                     unsafe {
                         DisconnectNamedPipe(h);
                     }
                 }
                 ERROR_PIPE_LISTENING => thread::sleep(Duration::from_millis(75)),
+                // SAFETY: The previous client has closed the still-owned server instance.
                 ERROR_NO_DATA => unsafe {
                     DisconnectNamedPipe(h);
                 },
@@ -127,6 +133,7 @@ fn serve() -> io::Result<()> {
 fn peer(pipe: &File, owner: &str) -> io::Result<Client> {
     let mut pid = 0;
     let mut session = 0;
+    // SAFETY: Both output DWORDs and the borrowed pipe handle are live for these queries.
     unsafe {
         if GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) == 0
             || GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut session) == 0
@@ -139,6 +146,7 @@ fn peer(pipe: &File, owner: &str) -> io::Result<Client> {
 fn peek(pipe: &File) -> io::Result<(u32, usize)> {
     let mut header = [0u8; 4];
     let mut total = 0;
+    // SAFETY: The four-byte header and the available-byte count are writable through the call.
     let ok = unsafe {
         PeekNamedPipe(
             pipe.as_raw_handle(),
@@ -162,7 +170,7 @@ pub(crate) fn await_message(pipe: &File) -> io::Result<()> {
         }
         let (total, len) = peek(pipe)?;
         if total >= 4 {
-            if len > MAX {
+            if len > MAX_REQUEST {
                 return Err(io::Error::other("invalid service message size"));
             }
             if total as usize >= len + 4 {
@@ -179,15 +187,15 @@ fn listen(name: &str, owner: &str) -> io::Result<File> {
     // Windows also needs FILE_READ_ATTRIBUTES on open.
     // Generic write would also grant FILE_CREATE_PIPE_INSTANCE.
     let security = Security::new(&format!("D:P(A;;GA;;;SY)(A;;0x00100083;;;{owner})"))?;
-    let size = (MAX + 4) as u32;
+    // SAFETY: The UTF-16 name and the security descriptor outlive pipe creation.
     let h = unsafe {
         CreateNamedPipeW(
             wide(name).as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
             1,
-            size,
-            size,
+            (MAX_REPLY + 4) as u32,
+            (MAX_REQUEST + 4) as u32,
             0,
             &security.attributes(),
         )
@@ -195,6 +203,7 @@ fn listen(name: &str, owner: &str) -> io::Result<File> {
     if h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: The fresh non-invalid handle is transferred exactly once to File.
     Ok(unsafe { File::from_raw_handle(h) })
 }
 
@@ -209,11 +218,12 @@ mod tests {
         };
         use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
         let name = format!(r"\\.\pipe\easyproxy-test-{}", std::process::id());
-        let user = easyproxy::divert::account::current_sid()?;
+        let user = crate::divert::account::current_sid()?;
         let mut server = super::listen(&name, &user).expect("server pipe");
         let mut client = open_pipe(&name).expect("client pipe");
         let mut actual = 0;
         assert_ne!(
+            // SAFETY: The client owns its handle and actual points to a writable DWORD.
             unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut actual) },
             0
         );

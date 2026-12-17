@@ -55,5 +55,8 @@ windows-sys = { version = "0.61.2", features = [
 # Allow the interactive tray test to run eframe on the Rust test thread.
 winit = { version = "0.30", default-features = false }
 
-[profile.service]
-inherits = "release"
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

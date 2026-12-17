@@ -1,6 +1,9 @@
 //! Two same-named children in distinct directories produce independent ground truth.
 //! Only the observer sees WinDivert. Client logs are used strictly for grading.
-use crate::divert::Capture;
+use crate::divert::{
+    Owner,
+    capture::{Capture, Event, Key},
+};
 use std::{
     collections::HashMap,
     env, fs,
@@ -21,30 +24,6 @@ const ADDRESSES: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::LOCALHOST),
     IpAddr::V6(Ipv6Addr::LOCALHOST),
 ];
-
-// One fixed destination per family in each observation session.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Key {
-    pub v6: bool,
-    pub proto: u8,
-    pub src: u16,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Owner {
-    pub pid: u32,
-    pub path: PathBuf,
-    pub created: u64,
-}
-pub enum Event {
-    Packet(Key, i64),
-    Metadata {
-        key: Key,
-        timestamp: i64,
-        owner: Option<Owner>,
-        ready: i64,
-        socket: bool,
-    },
-}
 
 pub fn client(port: u16, n: usize) -> io::Result<()> {
     let mut held = Vec::new();

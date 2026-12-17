@@ -15,10 +15,18 @@ pub enum Mode {
     Http,
 }
 impl Mode {
-    pub fn default_server(self) -> &'static str {
-        match self {
-            Self::Socks5 => "127.0.0.1:10808",
-            Self::Http => "127.0.0.1:10809",
+    pub fn default_server(self) -> SocketAddr {
+        let port = match self {
+            Self::Socks5 => 10808,
+            Self::Http => 10809,
+        };
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
+    }
+
+    pub fn resolve_server(self, server: Option<&str>) -> io::Result<SocketAddr> {
+        match server {
+            Some(endpoint) => endpoint.parse::<crate::proxy::Endpoint>()?.select(),
+            None => Ok(self.default_server()),
         }
     }
 

@@ -105,11 +105,11 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - Changing a filter affects new TCP connections and subsequent UDP packets. Established TCP connections keep their original route. Only proxied traffic counts toward the app's totals. Turning off an app's rule preserves its filters.
 
 > [!NOTE]
-> Address filters require a build newer than v0.1.2. If you installed the optional Windows service with v0.1.2 or earlier, stop routing and use **Settings → Windows service → Uninstall**, then **Install** from the new build. The older service can still run unfiltered rules. easyproxy rejects filtered rules on that service so it cannot silently ignore them.
+> Address filters are available in the development build. If you use the optional Windows service, install it from the same build as the desktop app.
 
 ## Daily use
 
-- **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. Starting a new session resets the counters.
+- **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. The session total includes removed and disabled apps. The app keeps individual counters for up to 128 recently disabled or removed apps within a 64 KiB path budget. Starting a new session resets all counters.
 - **Close the window** to keep easyproxy running in the system tray. Click the icon to reopen it. Right-click to start or stop routing, or choose **Exit** to quit.
 - **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
 
@@ -124,7 +124,11 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 3. Once the service shows **Running**, set **Routing** to **On**.
 4. Make sure the network and proxy are available at sign-in. easyproxy retries for up to 30 seconds.
 
-When updating from v0.1.1 or earlier, existing loopback settings and saved logins carry over. Follow the [service upgrade instructions](#address-filters) to enable remote proxies and address filters.
+## Updates and settings
+
+The desktop app and the Windows service must use the same protocol. To update the service, stop routing, choose **Settings → Windows service → Uninstall**, then click **Install** in the new build.
+
+The desktop app saves settings in `%LOCALAPPDATA%\easyproxy\settings.json`. If it cannot read the file, it leaves it unchanged and reports the error. To start fresh, rename the file, launch easyproxy again and configure the proxy and apps. Profiles that stored only an IPv6 switch require a new configuration.
 
 <details>
 <summary><strong>Command line</strong></summary>
@@ -134,7 +138,10 @@ From an elevated PowerShell window, use `--proxy host:port` and put IPv6 address
 ```powershell
 .\bin\easyproxy.exe route socks5 --proxy proxy.example.com:1080 --seconds 60 Discord.exe
 .\bin\easyproxy.exe route http --proxy "[2001:db8::5]:3128" --seconds 60 chrome.exe
+.\bin\easyproxy.exe route socks5 --apps .\apps.txt
 ```
+
+For `--apps`, enter one executable name or absolute path per line. See [apps.example.txt](apps.example.txt). The desktop app never imports this file automatically. Run `easyproxy.exe --help` for all commands.
 
 </details>
 
@@ -151,6 +158,14 @@ cargo build --release --locked --bins
 
 The preparation script downloads and verifies WinDivert. The build produces the desktop app and the `easyproxy.exe` command-line utility.
 
-Run `cargo test --release --locked` for the standard tests. For an optional live filter test, start SOCKS5 on `127.0.0.1:10808` and HTTP CONNECT on `127.0.0.1:10809`. Run `.\target\release\easyproxy.exe route-test --filters` in an elevated PowerShell window. This uses WinDivert on reserved test ports. Two clients send HTTP and DNS requests to `1.1.1.1`, then switch their address filters and repeat using the same UDP sockets.
+Run the standard checks from the repository root.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --release --all-targets --locked -- -D warnings
+cargo test --release --locked
+```
+
+For an optional live filter test, start SOCKS5 on `127.0.0.1:10808` and HTTP CONNECT on `127.0.0.1:10809`. Run `.\target\release\easyproxy.exe route-test --filters` in an elevated PowerShell window. This uses WinDivert on reserved test ports. Two clients send HTTP and DNS requests to `1.1.1.1`, then switch their address filters and repeat using the same UDP sockets.
 
 </details>

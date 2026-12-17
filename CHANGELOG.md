@@ -12,7 +12,21 @@
 ### Changed
 
 - Filter changes apply to new TCP connections and subsequent UDP packets without restarting routing. Established TCP connections keep their route, and traffic counters retain their totals. Direct destinations bypass the HTTP mode UDP block.
-- Existing profiles keep their routing behavior. Disabling an app preserves its filters. Reinstall the optional Windows service in **Settings** to use filters with a service installed by v0.1.2 or earlier.
+- Disabling an app preserves its filters. The session total includes traffic from removed apps while individual counters for inactive apps use a bounded history.
+- The desktop app and service share one IPC implementation. Reinstall the optional Windows service from the same build in **Settings**.
+- The application list renders visible rows only. Process names and paths are deduplicated without regard to case.
+
+### Fixed
+
+- Preserve unreadable settings files and report the problem before starting the desktop app.
+- Keep routing with the last accepted rules when an update exceeds the IPC size limit.
+- Release the proxy check controls if the background check stops unexpectedly. Keep unrelated settings changes when a pending app update completes.
+- Reject truncated DNS and STUN diagnostic inputs without panicking.
+
+### Removed
+
+- Removed the path-only service protocol and automatic imports from `apps.txt`. The CLI still accepts explicit `--apps` files.
+- Removed migration of profiles that used an IPv6 toggle instead of a proxy address. Rename an incompatible `settings.json` before creating a new profile.
 
 ## [0.1.2] - 2026-12-17
 

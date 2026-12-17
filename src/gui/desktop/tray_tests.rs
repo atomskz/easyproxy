@@ -1,7 +1,8 @@
 //! Exercise the actual window, popup menu and shell icon without modifying
 //! Run, launching an elevated worker or capturing any traffic.
-use super::super::{Command, Config, Controller, Event, Item, Snapshot, Window};
+use super::super::{Command, Config, Controller, Item, Window};
 use super::*;
+use easyproxy::{divert::route::Snapshot, ipc::Event};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ fn test_window() -> Window {
         enabled: true,
         filter: Default::default(),
     });
-    let mut app = Window::new(config, None, false);
+    let mut app = Window::new(config, false);
     app.connect = |start, required| {
         assert!(!required, "a menu command is a manual start");
         assert!(matches!(start, Command::Start(Mode::Socks5, _, paths, None)
@@ -55,13 +56,10 @@ fn tray_labels_colors_and_stale_commands() {
     app.state = State::Waiting;
     let waiting = app.tray_status(false);
     assert_eq!(waiting.action, Some(RoutingAction::CancelWait));
-    let (guard, _) = mpsc::channel();
-    let (_tx, result) = mpsc::channel();
-    app.waiting = Some(super::super::ProxyWait {
-        require_service: true,
-        result,
-        _cancel_on_drop: guard,
-    });
+    app.waiting = Some(crate::session::wait_for_proxy(
+        easyproxy::proxy::Endpoint::Ip(Mode::Http.default_server()),
+        Some(Duration::ZERO),
+    ));
     app.apply_tray_action(RoutingAction::CancelWait);
     assert_eq!(app.state, State::Idle);
     assert!(app.waiting.is_none());
@@ -94,12 +92,15 @@ struct Cycle {
 
 impl Cycle {
     fn advance(&mut self, hwnd: HWND) -> bool {
-        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
-        assert_eq!(unsafe { IsWindowVisible(main_window()) }, 0);
+        // SAFETY: Both windows belong to the event loop running this test.
+        unsafe {
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_eq!(IsWindowVisible(main_window()), 0);
+        }
         let status = current(hwnd).expect("attached tray");
         let popup = create_menu(status);
         assert!(!popup.is_null());
-        // Inspect the native item and send the same ID as TrackPopupMenu.
+        // SAFETY: The test owns the menu, reads it synchronously, then destroys it once.
         let (id, flags) = unsafe {
             let id = GetMenuItemID(popup, 1);
             let flags = GetMenuState(popup, id, MF_BYCOMMAND);
@@ -230,7 +231,7 @@ fn window_cycle(start_hidden: bool) {
             let start = Instant::now();
             let mut phase = 0;
             builder.with_any_thread(true).with_msg_hook(move |raw| {
-                // Inspect only the messages in our test process's own event loop.
+                // SAFETY: winit passes a live MSG pointer to this hook. No reference escapes the hook.
                 let msg = unsafe { &*raw.cast::<MSG>() };
                 let host = msg.hwnd;
                 let Some(status) = current(host) else {
@@ -243,6 +244,7 @@ fn window_cycle(start_hidden: bool) {
                     return false;
                 }
                 let main = main_window();
+                // SAFETY: The hook runs on the thread owning the main window.
                 let visible = unsafe { IsWindowVisible(main) != 0 };
                 if start.elapsed() > Duration::from_secs(8) {
                     select(host, status, EXIT);
@@ -254,6 +256,7 @@ fn window_cycle(start_hidden: bool) {
                 }
                 match (phase, visible) {
                     (0, true) => {
+                        // SAFETY: WM_CLOSE carries no pointers and targets the test window.
                         unsafe { PostMessageW(main, WM_CLOSE, 0, 0) };
                         phase = 1;
                     }
@@ -264,6 +267,7 @@ fn window_cycle(start_hidden: bool) {
                         phase = 2;
                     }
                     (2, true) => {
+                        // SAFETY: WM_CLOSE carries no pointers and targets the test window.
                         unsafe { PostMessageW(main, WM_CLOSE, 0, 0) };
                         phase = 3;
                     }

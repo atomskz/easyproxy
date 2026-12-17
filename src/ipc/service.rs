@@ -24,20 +24,16 @@ use windows_sys::{
     },
     core::w,
 };
-#[path = "service_host.rs"]
 mod host;
-#[path = "service_install.rs"]
 mod install;
 pub(super) use host::await_message;
 pub use host::dispatch;
 pub use install::{install, remove};
 
 const NAME: *const u16 = w!("EasyProxyRouting");
-const PIPE: &str = r"\\.\pipe\easyproxy-routing-v2";
-const LEGACY_PIPE: &str = r"\\.\pipe\easyproxy-routing-v1";
-// Keep the SCM command line stable so older installations can be removed.
-pub const PROTOCOL: &str = "--service-v1";
-pub const UPGRADE: &str = "Reinstall the Windows service in Settings to use address filters";
+const PIPE: &str = r"\\.\pipe\easyproxy-routing-v3";
+pub const SERVICE_ARG: &str = "--service-v1";
+pub const PIPE_MISSING: &str = "Service unavailable. Reinstall the Windows service in Settings";
 pub const REQUIRED: &str = "Install the Windows service in Settings for automatic routing";
 pub const UNAVAILABLE: &str = "The easyproxy service is not running";
 const BUSY: &str = "Routing is already active in another window";
@@ -46,6 +42,7 @@ struct Security(*mut std::ffi::c_void);
 impl Security {
     fn new(sddl: &str) -> io::Result<Self> {
         let mut sd = ptr::null_mut();
+        // SAFETY: The SDDL is nul-terminated and the returned allocation is owned by Security.
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide(sddl).as_ptr(),
@@ -69,6 +66,7 @@ impl Security {
 }
 impl Drop for Security {
     fn drop(&mut self) {
+        // SAFETY: Conversion returned one LocalAlloc descriptor owned by this wrapper.
         unsafe {
             LocalFree(self.0);
         }
@@ -85,6 +83,7 @@ fn valid_sid(s: &str) -> bool {
 struct Handle(SC_HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: Only non-null SCM handles are wrapped and this is their sole owner.
         unsafe {
             CloseServiceHandle(self.0);
         }
@@ -99,15 +98,18 @@ impl Handle {
         }
     }
     fn manager(access: u32) -> io::Result<Self> {
+        // SAFETY: Null pointers select the local machine and its active services database.
         Self::wrap(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | access) })
     }
     fn open(access: u32) -> io::Result<Self> {
         let manager = Self::manager(0)?;
+        // SAFETY: The manager remains live and NAME is a static, nul-terminated service name.
         Self::wrap(unsafe { OpenServiceW(manager.0, NAME, SERVICE_QUERY_STATUS | access) })
     }
     fn query(&self) -> io::Result<SERVICE_STATUS_PROCESS> {
         let mut status = SERVICE_STATUS_PROCESS::default();
         let mut n = 0;
+        // SAFETY: The output buffer matches SC_STATUS_PROCESS_INFO and its exact byte size.
         if unsafe {
             QueryServiceStatusEx(
                 self.0,
@@ -156,7 +158,7 @@ fn open_pipe(name: &str) -> io::Result<File> {
 
 /// Never transmit a configuration to a pipe that isn't owned by the SCM service.
 /// Identification-only QoS also prevents the server from impersonating the caller.
-pub fn connect(required: bool) -> io::Result<Option<(File, bool)>> {
+pub fn connect(required: bool) -> io::Result<Option<File>> {
     let start = Instant::now();
     loop {
         match status().map_err(|e| io::Error::other(format!("SCM · {e}")))? {
@@ -166,15 +168,10 @@ pub fn connect(required: bool) -> io::Result<Option<(File, bool)>> {
                 return Err(io::Error::other(UNAVAILABLE));
             }
             State::Stopped => {}
-            State::Running(pid) => match open_pipe(PIPE).map(|p| (p, false)).or_else(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    open_pipe(LEGACY_PIPE).map(|p| (p, true))
-                } else {
-                    Err(e)
-                }
-            }) {
-                Ok((file, legacy)) => {
+            State::Running(pid) => match open_pipe(PIPE) {
+                Ok(file) => {
                     let mut actual = 0;
+                    // SAFETY: The connected File owns the pipe and actual is a writable process ID.
                     if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut actual) }
                         == 0
                         || actual != pid
@@ -182,7 +179,7 @@ pub fn connect(required: bool) -> io::Result<Option<(File, bool)>> {
                     {
                         return Err(io::Error::other("Unexpected service pipe owner"));
                     }
-                    return Ok(Some((file, legacy)));
+                    return Ok(Some(file));
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     if start.elapsed() > Duration::from_millis(700) {
@@ -192,6 +189,9 @@ pub fn connect(required: bool) -> io::Result<Option<(File, bool)>> {
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         && start.elapsed() < Duration::from_secs(3) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::other(PIPE_MISSING));
+                }
                 Err(e) => return Err(io::Error::other(format!("Service pipe · {e}"))),
             },
         }

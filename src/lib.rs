@@ -6,6 +6,8 @@ pub mod divert;
 pub mod filter;
 #[cfg(windows)]
 pub mod flow;
+#[cfg(windows)]
+pub mod ipc;
 pub mod probe;
 pub mod proxy;
 pub mod socks;
@@ -17,3 +19,5 @@ pub mod tcp_test;
 pub mod tunnel;
 #[cfg(windows)]
 pub mod udp_packet;
+#[cfg(windows)]
+mod vendor;
