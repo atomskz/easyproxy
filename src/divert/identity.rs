@@ -20,6 +20,7 @@ use windows_sys::Win32::{
         MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
         TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     },
+    System::Performance::QueryPerformanceCounter,
 };
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,11 @@ enum Table {
 
 fn table(local: SocketAddr, kind: Table) -> io::Result<Vec<u32>> {
     let mut data = vec![0u32; 2048];
+    query_table(local, kind, &mut data)?;
+    owner_rows(local, kind, &data)
+}
+
+fn query_table(local: SocketAddr, kind: Table, data: &mut Vec<u32>) -> io::Result<()> {
     let mut size = (data.len() * 4) as u32;
     let family = if local.is_ipv4() { 2 } else { 23 };
     for _ in 0..4 {
@@ -56,42 +62,86 @@ fn table(local: SocketAddr, kind: Table) -> io::Result<Vec<u32>> {
             }
         };
         if error == ERROR_INSUFFICIENT_BUFFER {
-            data.resize(size.div_ceil(4) as usize, 0);
+            // Allow the table to grow between sizing and reading it.
+            data.resize(size.div_ceil(4) as usize + 1024, 0);
+            size = (data.len() * 4) as u32;
             continue;
         }
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
-        let count = data[0] as usize;
-        let mut result = vec![];
-        let mut check = |ip: IpAddr, port: u32, pid: u32| {
-            if (ip.is_unspecified() || ip == local.ip())
-                && u16::from_be(port as u16) == local.port()
-            {
-                result.push(pid);
-            }
-        };
-        macro_rules! rows {
-            ($row:ty) => {{
-                if count * size_of::<$row>() + 4 > data.len() * 4 {
-                    return Err(io::Error::other("short owner table"));
-                }
-                // SAFETY: bounds checked, rows only contain integers.
-                unsafe { std::slice::from_raw_parts(data[1..].as_ptr().cast::<$row>(), count) }
-            }};
+        return Ok(());
+    }
+    Err(io::Error::other("unstable owner table"))
+}
+
+fn owner_rows(local: SocketAddr, kind: Table, data: &[u32]) -> io::Result<Vec<u32>> {
+    let count = data[0] as usize;
+    let mut result = vec![];
+    let mut check = |ip: IpAddr, port: u32, pid: u32| {
+        if (ip.is_unspecified() || ip == local.ip()) && u16::from_be(port as u16) == local.port() {
+            result.push(pid);
         }
-        macro_rules! read_rows {
-            ($v4:ty, $v6:ty) => {{
-                if local.is_ipv4() {
-                    for row in rows!($v4) {
+    };
+    macro_rules! rows {
+        ($row:ty) => {{
+            if count * size_of::<$row>() + 4 > size_of_val(data) {
+                return Err(io::Error::other("short owner table"));
+            }
+            // SAFETY: bounds checked, rows only contain integers.
+            unsafe { std::slice::from_raw_parts(data[1..].as_ptr().cast::<$row>(), count) }
+        }};
+    }
+    macro_rules! read_rows {
+        ($v4:ty, $v6:ty) => {{
+            if local.is_ipv4() {
+                for row in rows!($v4) {
+                    check(
+                        Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()).into(),
+                        row.dwLocalPort,
+                        row.dwOwningPid,
+                    );
+                }
+            } else {
+                for row in rows!($v6) {
+                    check(
+                        Ipv6Addr::from(row.ucLocalAddr).into(),
+                        row.dwLocalPort,
+                        row.dwOwningPid,
+                    );
+                }
+            }
+        }};
+    }
+    match kind {
+        Table::Udp => read_rows!(MIB_UDPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID),
+        Table::TcpListeners => read_rows!(MIB_TCPROW_OWNER_PID, MIB_TCP6ROW_OWNER_PID),
+        Table::Connecting(remote) => {
+            // Only SYN_SENT rows match a new locally initiated connection.
+            let matches = |state: u32, ip: IpAddr, port: u32| {
+                state == 3 && ip == remote.ip() && u16::from_be(port as u16) == remote.port()
+            };
+            if local.is_ipv4() {
+                for row in rows!(MIB_TCPROW_OWNER_PID) {
+                    if matches(
+                        row.dwState,
+                        Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()).into(),
+                        row.dwRemotePort,
+                    ) {
                         check(
                             Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()).into(),
                             row.dwLocalPort,
                             row.dwOwningPid,
                         );
                     }
-                } else {
-                    for row in rows!($v6) {
+                }
+            } else {
+                for row in rows!(MIB_TCP6ROW_OWNER_PID) {
+                    if matches(
+                        row.dwState,
+                        Ipv6Addr::from(row.ucRemoteAddr).into(),
+                        row.dwRemotePort,
+                    ) {
                         check(
                             Ipv6Addr::from(row.ucLocalAddr).into(),
                             row.dwLocalPort,
@@ -99,50 +149,10 @@ fn table(local: SocketAddr, kind: Table) -> io::Result<Vec<u32>> {
                         );
                     }
                 }
-            }};
-        }
-        match kind {
-            Table::Udp => read_rows!(MIB_UDPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID),
-            Table::TcpListeners => read_rows!(MIB_TCPROW_OWNER_PID, MIB_TCP6ROW_OWNER_PID),
-            Table::Connecting(remote) => {
-                // Only SYN_SENT rows match a new locally initiated connection.
-                let matches = |state: u32, ip: IpAddr, port: u32| {
-                    state == 3 && ip == remote.ip() && u16::from_be(port as u16) == remote.port()
-                };
-                if local.is_ipv4() {
-                    for row in rows!(MIB_TCPROW_OWNER_PID) {
-                        if matches(
-                            row.dwState,
-                            Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()).into(),
-                            row.dwRemotePort,
-                        ) {
-                            check(
-                                Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()).into(),
-                                row.dwLocalPort,
-                                row.dwOwningPid,
-                            );
-                        }
-                    }
-                } else {
-                    for row in rows!(MIB_TCP6ROW_OWNER_PID) {
-                        if matches(
-                            row.dwState,
-                            Ipv6Addr::from(row.ucRemoteAddr).into(),
-                            row.dwRemotePort,
-                        ) {
-                            check(
-                                Ipv6Addr::from(row.ucLocalAddr).into(),
-                                row.dwLocalPort,
-                                row.dwOwningPid,
-                            );
-                        }
-                    }
-                }
             }
         }
-        return Ok(result);
     }
-    Err(io::Error::other("unstable owner table"))
+    Ok(result)
 }
 
 fn matches_target(
@@ -168,18 +178,62 @@ fn matches_target(
     Ok(Some(grant))
 }
 
-pub(super) fn tcp_target(flow: Flow, selected: &Rules) -> Result<Option<Arc<Grant>>, &'static str> {
-    let start = Instant::now();
-    loop {
-        let rows = table(flow.local, Table::Connecting(flow.remote))
-            .map_err(|_| "TCP table unavailable")?;
-        match rows.as_slice() {
-            [pid] => return matches_target(*pid, selected, flow),
-            [] if start.elapsed() < Duration::from_millis(5) => {
-                std::thread::sleep(Duration::from_millis(1))
+/// A burst of already captured SYNs can share one Windows table read. A SYN
+/// captured after the query started must always trigger a new lookup, even
+/// when it reuses the same local port and remote endpoint.
+#[derive(Default)]
+pub(super) struct TcpOwners {
+    data: Vec<u32>,
+    sampled: Option<(Instant, i64, bool)>,
+}
+
+impl TcpOwners {
+    fn covers(&self, timestamp: i64, ipv4: bool) -> bool {
+        self.sampled.is_some_and(|(when, before, family)| {
+            timestamp > 0
+                && timestamp < before
+                && family == ipv4
+                && when.elapsed() < Duration::from_millis(10)
+        })
+    }
+
+    pub(super) fn target(
+        &mut self,
+        flow: Flow,
+        timestamp: i64,
+        selected: &Rules,
+    ) -> Result<Option<Arc<Grant>>, &'static str> {
+        let start = Instant::now();
+        let kind = Table::Connecting(flow.remote);
+        let ipv4 = flow.local.is_ipv4();
+        let mut reuse = self.covers(timestamp, ipv4);
+        loop {
+            if !reuse {
+                self.sampled = None;
+                if self.data.is_empty() {
+                    self.data.resize(2048, 0);
+                }
+                let mut before = 0;
+                let when = Instant::now();
+                // SAFETY: WinDivert timestamps use QPC. Failure leaves reuse disabled.
+                let timed = unsafe { QueryPerformanceCounter(&mut before) } != 0;
+                query_table(flow.local, kind, &mut self.data)
+                    .map_err(|_| "TCP table unavailable")?;
+                if timed {
+                    self.sampled = Some((when, before, ipv4));
+                }
             }
-            [] => return Err("no SYN_SENT row for TCP flow"),
-            _ => return Err("ambiguous TCP owner"),
+            let rows =
+                owner_rows(flow.local, kind, &self.data).map_err(|_| "TCP table unavailable")?;
+            match rows.as_slice() {
+                [pid] => return matches_target(*pid, selected, flow),
+                _ if reuse => reuse = false,
+                [] if start.elapsed() < Duration::from_millis(5) => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                [] => return Err("no SYN_SENT row for TCP flow"),
+                _ => return Err("ambiguous TCP owner"),
+            }
         }
     }
 }
@@ -355,6 +409,21 @@ impl Owners {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tcp_snapshot_only_covers_syns_already_waiting_in_the_same_family() {
+        let mut owners = TcpOwners {
+            data: vec![],
+            sampled: Some((Instant::now(), 100, true)),
+        };
+        assert!(owners.covers(99, true));
+        assert!(!owners.covers(100, true));
+        assert!(!owners.covers(101, true));
+        assert!(!owners.covers(99, false));
+        assert!(!owners.covers(0, true));
+        owners.sampled = Some((Instant::now() - Duration::from_secs(1), 100, true));
+        assert!(!owners.covers(99, true));
+    }
+
     #[test]
     fn identifies_listener_and_accepts_unrelated_target() -> io::Result<()> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;

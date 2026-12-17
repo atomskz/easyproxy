@@ -2,7 +2,12 @@
 //! the main response until the simulated application has closed its write half.
 use super::*;
 use crate::tunnel::{self, Mode};
-use std::{net::TcpListener, sync::mpsc, thread};
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
@@ -51,24 +56,27 @@ fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
         .get_mut::<Socket>(app.handle)
         .connect(app.iface.context(), flow.remote, flow.local)
         .unwrap();
-    let (to_relay, rx) = mpsc::channel::<Vec<u8>>();
+    let (to_relay, mut rx) = crate::divert::tasks::Queue::new(128);
     let (to_app, incoming) = mpsc::channel::<Vec<u8>>();
-    let mut emit = |packet: &[u8]| to_relay.send(packet.to_vec()).map_err(io::Error::other);
+    let mut emit = |packet: &[u8]| to_relay.push(packet).map_err(io::Error::other);
     app.poll(&mut emit)?;
-    let first = rx.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+    let first = rx.try_recv().unwrap().data;
     let relay = thread::spawn(move || -> io::Result<()> {
         let mut stack = Stack::new(flow, first);
         let mut stream = tunnel::dial(server)?;
         let prefix = tunnel::establish(&mut stream, mode, flow.remote)?;
         let grant = crate::divert::route::Grant::default();
-        stack.relay(
-            stream,
-            prefix,
-            rx,
-            &AtomicBool::new(false),
-            &grant,
-            &mut |p| to_app.send(p.to_vec()).map_err(io::Error::other),
-        )?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(stack.relay(
+                stream,
+                prefix,
+                rx,
+                &AtomicBool::new(false),
+                &grant,
+                &mut |p| to_app.send(p.to_vec()).map_err(io::Error::other),
+            ))?;
         assert_eq!(grant.meter.tx.load(Relaxed), 1_048_576);
         assert_eq!(grant.meter.rx.load(Relaxed), 1_048_581);
         Ok(())
@@ -102,8 +110,8 @@ fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
         }
         match incoming.recv_timeout(Duration::from_millis(2)) {
             Ok(p) => app.link.pending.push_back(p),
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
     assert!(

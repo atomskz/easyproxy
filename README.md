@@ -78,6 +78,10 @@ To change the executable or matching method, open the app's **…** menu, select
 > [!IMPORTANT]
 > Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
 
+The development build allows up to **256 simultaneous proxied TCP connections** and **256 SOCKS5 UDP sessions** across all selected apps. Each UDP session represents one local and remote address and port pair. Each uses a separate SOCKS5 association. Your proxy may have lower limits.
+
+The two limits are independent. At capacity, easyproxy refuses additional matching TCP connections or drops packets for new matching UDP sessions. It keeps existing sessions running and does not send overflow traffic directly. Direct connections do not consume these slots. The CLI reports capacity rejections as `limited` in each protocol summary. Windows can retry a refused TCP connection several times.
+
 ## Address filters
 
 Each app has its own destination list. For example, Chrome can reach a home router directly while using the proxy for websites. Other apps keep their own rules. Existing and newly added apps start with no filters.
@@ -169,6 +173,10 @@ cargo fmt --all -- --check
 cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --locked
 ```
+
+For the optional Windows load test, run `.\scripts\load-test.ps1` from PowerShell and approve the administrator prompt. The script builds a separate client and a loopback echo proxy. WinDivert intercepts the client's synthetic traffic to a test address. A second filter counts and drops packets that bypass the relay. The test checks SOCKS5 and HTTP CONNECT, validates replies and byte counts, then verifies that slots can be reused after overload. It prints the report path under `target\release\deps`.
+
+The report includes round-trip latency at the 95th percentile in microseconds (TCP/UDP), elapsed time, thread count, private memory and CPU time. Process measurements include the test proxy and relay, and exclude the separate client. These local measurements do not predict latency through an internet proxy.
 
 For an optional live filter test, start SOCKS5 on `127.0.0.1:10808` and HTTP CONNECT on `127.0.0.1:10809`. Run `.\target\release\easyproxy.exe route-test --filters` in an elevated PowerShell window. This uses WinDivert on reserved test ports. Two clients send HTTP and DNS requests to `1.1.1.1`, then switch their address filters and repeat using the same UDP sockets.
 

@@ -63,6 +63,8 @@ pub struct Snapshot {
     pub errors: u64,
 }
 pub struct Rules {
+    #[cfg(test)]
+    pub(super) load_port: Option<u16>,
     apps: RwLock<Registry>,
     pub(super) epoch: AtomicU64,
     pub mode: Mode,
@@ -118,6 +120,8 @@ impl Rules {
             return Err(io::Error::other("no applications selected"));
         }
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            load_port: None,
             apps: RwLock::new(Registry::new(apps)),
             epoch: AtomicU64::new(0),
             mode,
@@ -142,6 +146,16 @@ impl Rules {
     }
     pub(super) fn selects(&self, path: &Path) -> bool {
         self.grant(path).is_some()
+    }
+    pub(super) fn capture_filter(&self, protocol: &str) -> String {
+        let filter = format!("outbound and !loopback and {protocol}");
+        #[cfg(test)]
+        if let Some(port) = self.load_port {
+            return format!(
+                "{filter} and ip.DstAddr == 192.0.2.1 and {protocol}.DstPort == {port}"
+            );
+        }
+        filter
     }
     pub(super) fn grant_for(
         &self,

@@ -2,6 +2,7 @@
 //! segments to the network. Process ownership excludes the relay's own sockets.
 mod stack;
 use super::route::{self, Rules};
+use super::tasks::{Queue, QueueError, Receiver, Sessions};
 use super::{
     Address, Api, Handle, identity,
     packet_io::{Listener, SNIFF, open},
@@ -19,13 +20,11 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, SyncSender},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-const MAX_ACTIVE: usize = 64;
+pub(super) const MAX_ACTIVE: usize = 256;
 const MAX_TRACKED: usize = 16384;
 const RETAIN: Duration = Duration::from_secs(120);
 
@@ -65,6 +64,7 @@ pub struct Stats {
     pub unknown: AtomicU64,
     pub errors: AtomicU64,
     pub refused: AtomicU64,
+    pub(super) limited: AtomicU64,
     first: Mutex<Option<String>>,
 }
 impl Stats {
@@ -84,12 +84,13 @@ impl Stats {
     pub fn summary(&self) -> String {
         let n = |c: &AtomicU64| c.load(Relaxed);
         let mut line = format!(
-            "direct={} selected={} connected={} unknown={} refused={} errors={}",
+            "direct={} selected={} connected={} unknown={} refused={} limited={} errors={}",
             n(&self.direct),
             n(&self.selected),
             n(&self.tunnels),
             n(&self.unknown),
             n(&self.refused),
+            n(&self.limited),
             n(&self.errors)
         );
         if let Some(first) = &*self.first.lock().unwrap() {
@@ -144,49 +145,66 @@ impl Context {
         .map(Some)
     }
 
-    fn session(
-        &self,
+    fn connect(&self, flow: Flow) -> io::Result<(std::net::TcpStream, Vec<u8>, Option<Listener>)> {
+        identity::check_target(&self.rules)?;
+        let mut socket = tunnel::dial(self.rules.server)?;
+        let witness = self.witness(socket.local_addr()?, flow)?;
+        let prefix = tunnel::establish_with(
+            &mut socket,
+            self.rules.mode,
+            flow.remote,
+            self.rules.auth.as_ref(),
+        )
+        .inspect_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
+            ) {
+                self.stats.refused.fetch_add(1, Relaxed);
+            }
+        })?;
+        Ok((socket, prefix, witness))
+    }
+
+    async fn session(
+        self: &Arc<Self>,
         flow: Flow,
         first: Vec<u8>,
         addr: Address,
-        rx: mpsc::Receiver<Vec<u8>>,
+        rx: Receiver,
         grant: Arc<route::Grant>,
     ) -> io::Result<()> {
-        let mut stack = stack::Stack::new(flow, first);
         let inbound = Address {
             endpoint: addr.endpoint,
             flags: addr.flags & (1 << 20),
             ..Default::default()
         };
         let mut deliver = |reply: &[u8]| self.handle.forward(&inbound, reply);
-        if self.stop.load(Relaxed) || !grant.valid() {
-            return stack.abort(&mut deliver);
-        }
-        let run = || -> io::Result<()> {
-            identity::check_target(&self.rules)?;
-            let mut socket = tunnel::dial(self.rules.server)?;
-            let _witness = self.witness(socket.local_addr()?, flow)?;
-            let prefix = tunnel::establish_with(
-                &mut socket,
-                self.rules.mode,
-                flow.remote,
-                self.rules.auth.as_ref(),
-            )
-            .inspect_err(|e| {
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
-                ) {
-                    self.stats.refused.fetch_add(1, Relaxed);
-                }
-            })?;
-            if self.stop.load(Relaxed) || !grant.valid() {
-                return stack.abort(&mut deliver);
+        let ctx = self.clone();
+        let permit = grant.clone();
+        let connected = tokio::task::spawn_blocking(move || {
+            if ctx.stop.load(Relaxed) || !permit.valid() {
+                return Ok(None);
             }
-            self.stats.tunnels.fetch_add(1, Relaxed);
-            stack.relay(socket, prefix, rx, &self.stop, &grant, &mut deliver)
+            ctx.connect(flow).map(Some)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+        let (socket, prefix, _witness) = match connected {
+            Ok(Some(c)) if !self.stop.load(Relaxed) && grant.valid() => c,
+            Ok(_) => return stack::Stack::reject(flow, first, &mut deliver),
+            Err(error) => {
+                stack::Stack::reject(flow, first, &mut deliver)?;
+                return Err(error);
+            }
         };
-        if let Err(e) = run() {
+        let mut stack = stack::Stack::new(flow, first);
+        self.stats.tunnels.fetch_add(1, Relaxed);
+        if let Err(e) = stack
+            .relay(socket, prefix, rx, &self.stop, &grant, &mut deliver)
+            .await
+        {
             stack.abort(&mut deliver)?;
             return Err(e);
         }
@@ -196,14 +214,15 @@ impl Context {
 
 struct Entry {
     seq: i32,
-    tx: Option<SyncSender<Vec<u8>>>,
+    tx: Option<Queue>,
     closed: Arc<std::sync::OnceLock<Instant>>,
 }
 struct Router {
     ctx: Arc<Context>,
+    owners: identity::TcpOwners,
     selected: HashMap<Flow, Entry>,
     direct: HashMap<Flow, (i32, Instant)>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Sessions,
     cleaned: Instant,
 }
 impl Router {
@@ -236,12 +255,12 @@ impl Router {
         if let Some(entry) = self.selected.get_mut(&flow) {
             if !syn || seq == entry.seq {
                 if let Some(tx) = &entry.tx {
-                    match tx.try_send(bytes.to_vec()) {
+                    match tx.push(bytes) {
                         Ok(()) => return Ok(()),
-                        Err(mpsc::TrySendError::Full(_)) => {
+                        Err(QueueError::Full(())) => {
                             return Err(io::Error::other("TCP input queue full"));
                         }
-                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                        Err(QueueError::Closed(())) => {
                             entry.closed.get_or_init(Instant::now);
                             entry.tx = None;
                         }
@@ -259,7 +278,7 @@ impl Router {
         }
         self.direct.remove(&flow);
         let counters = &self.ctx.stats;
-        let grant = match identity::tcp_target(flow, &self.ctx.rules) {
+        let grant = match self.owners.target(flow, addr.timestamp, &self.ctx.rules) {
             Ok(Some(grant)) => grant,
             other => {
                 if let Err(e) = other {
@@ -279,23 +298,22 @@ impl Router {
             }
         };
         counters.selected.fetch_add(1, Relaxed);
-        self.workers.retain(|w| !w.is_finished());
-        if self.workers.len() >= MAX_ACTIVE || self.selected.len() >= MAX_TRACKED {
+        if self.workers.full()? || self.selected.len() >= MAX_TRACKED {
+            counters.limited.fetch_add(1, Relaxed);
             self.reject(flow, addr, bytes)?;
-            return Err(io::Error::other("TCP worker limit reached"));
+            return Err(io::Error::other("TCP session limit reached"));
         }
-        let (tx, rx) = mpsc::sync_channel(128);
+        let (tx, rx) = Queue::new(128);
         let ctx = self.ctx.clone();
         let first = bytes.to_vec();
         let closed = Arc::new(std::sync::OnceLock::new());
         let finished = closed.clone();
-        let worker = thread::Builder::new().spawn(move || {
-            if let Err(e) = ctx.session(flow, first, addr, rx, grant) {
+        self.workers.spawn(async move {
+            if let Err(e) = ctx.session(flow, first, addr, rx, grant).await {
                 ctx.stats.error(e);
             }
             finished.get_or_init(Instant::now);
-        })?;
-        self.workers.push(worker);
+        });
         self.selected.insert(
             flow,
             Entry {
@@ -312,18 +330,17 @@ impl Router {
             flags: addr.flags & (1 << 20),
             ..Default::default()
         };
-        stack::Stack::new(flow, bytes.to_vec())
-            .abort(&mut |reply| self.ctx.handle.forward(&inbound, reply))
+        stack::Stack::reject(flow, bytes.to_vec(), &mut |reply| {
+            self.ctx.handle.forward(&inbound, reply)
+        })
     }
 }
 impl Drop for Router {
     fn drop(&mut self) {
         self.ctx.stop.store(true, Relaxed);
         self.selected.clear();
-        for w in self.workers.drain(..) {
-            if w.join().is_err() {
-                self.ctx.stats.error("TCP worker stopped unexpectedly");
-            }
+        if let Err(e) = self.workers.finish() {
+            self.ctx.stats.error(e);
         }
     }
 }
@@ -355,7 +372,7 @@ impl Relay {
             drop(tunnel::dial(rules.server)?);
         }
         let api = Api::load()?;
-        let mut filter = "outbound and !loopback and tcp".to_owned();
+        let mut filter = rules.capture_filter("tcp");
         let mut observer = None;
         if let Some((ports, dest, record)) = &test {
             let restrict = |name: &str| {
@@ -401,9 +418,10 @@ impl Relay {
         });
         let mut router = Router {
             ctx: context.clone(),
+            owners: identity::TcpOwners::default(),
             selected: HashMap::new(),
             direct: HashMap::new(),
-            workers: Vec::new(),
+            workers: Sessions::new(MAX_ACTIVE)?,
             cleaned: Instant::now(),
         };
         let packets = Listener::start(context.handle.clone(), true, move |a, b| {

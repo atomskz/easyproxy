@@ -219,12 +219,12 @@ impl Association {
     }
 
     #[cfg(windows)]
-    pub fn receive<'a>(&self, buf: &'a mut [u8]) -> io::Result<(SocketAddr, &'a [u8])> {
-        self.check_control()?;
-        self.socket
-            .set_read_timeout(Some(Duration::from_millis(100)))?;
-        let n = self.socket.recv(buf)?;
-        unpack(&buf[..n])
+    pub(crate) fn into_async(self) -> io::Result<(tokio::net::TcpStream, tokio::net::UdpSocket)> {
+        self.socket.set_nonblocking(true)?;
+        Ok((
+            tokio::net::TcpStream::from_std(self.control)?,
+            tokio::net::UdpSocket::from_std(self.socket)?,
+        ))
     }
 
     pub fn request(

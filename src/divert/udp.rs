@@ -7,6 +7,7 @@ use super::{
 use super::{
     identity::{self, Binding, Owners},
     packet_io::{Listener, SNIFF, open},
+    tasks::{Queue, Receiver, Sessions},
 };
 use crate::tunnel::Mode;
 use crate::{flow::Flow, socks::Association, udp_packet};
@@ -18,13 +19,11 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, SyncSender},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-const MAX_SESSIONS: usize = 64;
+pub(super) const MAX_SESSIONS: usize = 256;
 const IDLE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
@@ -34,6 +33,7 @@ pub struct Counters {
     pub(crate) proxy: AtomicU64,
     pub(crate) replies: AtomicU64,
     errors: AtomicU64,
+    pub(super) limited: AtomicU64,
     proxy_timeouts: AtomicU64,
     unknown: AtomicU64,
     pub(crate) opens: AtomicU64,
@@ -59,7 +59,7 @@ impl Counters {
     }
     pub fn summary(&self) -> String {
         let mut result = format!(
-            "direct={} blocked={} socks_sent={} replies={} associations={} socket_matches={} unknown={} stale={} errors={} proxy_timeouts={}",
+            "direct={} blocked={} socks_sent={} replies={} associations={} socket_matches={} unknown={} stale={} limited={} errors={} proxy_timeouts={}",
             self.direct.load(Relaxed),
             self.blocked.load(Relaxed),
             self.proxy.load(Relaxed),
@@ -68,6 +68,7 @@ impl Counters {
             self.socket_hits.load(Relaxed),
             self.unknown.load(Relaxed),
             self.stale.load(Relaxed),
+            self.limited.load(Relaxed),
             self.errors.load(Relaxed),
             self.proxy_timeouts.load(Relaxed)
         );
@@ -184,119 +185,161 @@ struct Context {
 }
 
 struct Session {
-    tx: SyncSender<Vec<u8>>,
+    tx: Queue,
     alive: Arc<AtomicBool>,
     binding: Binding,
 }
 
+struct DatagramRelay {
+    ctx: Arc<Context>,
+    addr: Address,
+    flow: Flow,
+    binding: Binding,
+    alive: Arc<AtomicBool>,
+}
+
+impl DatagramRelay {
+    fn valid(&self) -> bool {
+        self.alive.load(Relaxed)
+            && !self.ctx.stop.load(Relaxed)
+            && self.ctx.owners.valid(self.flow, &self.binding)
+    }
+
+    fn connect(&self) -> io::Result<(Association, Option<Listener>)> {
+        let ctx = &self.ctx;
+        identity::check_target(&ctx.rules)?;
+        let assoc =
+            Association::open_with(ctx.rules.server, ctx.rules.auth.as_ref()).map_err(|e| {
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    ctx.stats.proxy_timeouts.fetch_add(1, Relaxed);
+                    return io::Error::new(ErrorKind::TimedOut, "SOCKS5 handshake timed out");
+                }
+                e
+            })?;
+        ctx.stats.opens.fetch_add(1, Relaxed);
+        let witness = ctx
+            .audit
+            .clone()
+            .map(|record| relay_witness(&ctx.handle.api, &assoc, self.flow, record))
+            .transpose()?;
+        Ok((assoc, witness))
+    }
+
+    fn reply(&self, socket: &tokio::net::UdpSocket, grant: &route::Grant) -> io::Result<bool> {
+        // Borrow only for a synchronous try_recv. No buffer lives across a yield.
+        thread_local! {
+            static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65535]);
+        }
+        BUFFER.with_borrow_mut(|buf| {
+            let n = match socket.try_recv(buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let (src, body) = crate::socks::unpack(&buf[..n])?;
+            if src != self.flow.remote || !self.valid() {
+                self.ctx.stats.stale.fetch_add(1, Relaxed);
+                return Ok(false);
+            }
+            self.ctx.handle.deliver(self.flow, self.addr, body)?;
+            grant.received(body.len());
+            self.ctx.stats.replies.fetch_add(1, Relaxed);
+            Ok(true)
+        })
+    }
+
+    async fn send(&self, socket: &tokio::net::UdpSocket, frame: &[u8]) -> io::Result<bool> {
+        while self.valid() {
+            match socket.try_send(frame) {
+                Ok(n) if n == frame.len() => return Ok(true),
+                Ok(_) => return Err(io::Error::other("short UDP send")),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => socket.writable().await?,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    async fn run(self: &Arc<Self>, mut rx: Receiver) -> io::Result<()> {
+        let task = self.clone();
+        let Some((assoc, mut witness)) =
+            tokio::task::spawn_blocking(move || task.valid().then(|| task.connect()).transpose())
+                .await
+                .map_err(io::Error::other)??
+        else {
+            return Ok(());
+        };
+        let (control, socket) = assoc.into_async()?;
+        let grant = self.binding.grant.as_ref().expect("selected UDP session");
+        let mut frame = Vec::with_capacity(1500);
+        frame.extend([0, 0, 0]);
+        crate::socks::address(&mut frame, self.flow.remote);
+        let header = frame.len();
+        let mut last = Instant::now();
+        let mut check = tokio::time::interval(Duration::from_millis(100));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while self.valid() && last.elapsed() < IDLE {
+            tokio::select! {
+                packet = rx.recv() => {
+                    let Some(packet) = packet else { break; };
+                    frame.truncate(header);
+                    frame.extend_from_slice(&packet.data);
+                    let sent = tokio::time::timeout(Duration::from_millis(100), self.send(&socket, &frame))
+                        .await.map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
+                    if !sent { break; }
+                    grant.sent(packet.data.len());
+                    self.ctx.stats.proxy.fetch_add(1, Relaxed);
+                    last = Instant::now();
+                }
+                ready = socket.readable() => {
+                    ready?;
+                    if self.reply(&socket, grant)? {
+                        last = Instant::now();
+                    }
+                }
+                ready = control.readable() => {
+                    ready?;
+                    match control.try_read(&mut [0]) {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                        Ok(0) => return Err(io::Error::new(ErrorKind::ConnectionAborted, "UDP control channel closed")),
+                        Ok(_) => return Err(io::Error::other("unexpected bytes on SOCKS5 control channel")),
+                    }
+                }
+                _ = check.tick() => {}
+            }
+        }
+        if let Some(observer) = &mut witness {
+            observer.finish()?;
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     fn start(
+        workers: &mut Sessions,
         ctx: Arc<Context>,
         addr: Address,
         flow: Flow,
         binding: Binding,
-    ) -> io::Result<(Self, JoinHandle<()>)> {
+    ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
-        let running = alive.clone();
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
-        let owner = binding.clone();
-        let worker = thread::Builder::new().spawn(move || {
-            let run = || -> io::Result<()> {
-                let grant = owner.grant.as_ref().expect("selected UDP session");
-                if !grant.valid_udp() {
-                    return Ok(());
-                }
-                identity::check_target(&ctx.rules)?;
-                let assoc = Association::open_with(ctx.rules.server, ctx.rules.auth.as_ref())
-                    .map_err(|e| {
-                        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                            ctx.stats.proxy_timeouts.fetch_add(1, Relaxed);
-                            return io::Error::new(
-                                ErrorKind::TimedOut,
-                                "SOCKS5 handshake timed out",
-                            );
-                        }
-                        e
-                    })?;
-                ctx.stats.opens.fetch_add(1, Relaxed);
-                let mut witness = ctx
-                    .audit
-                    .clone()
-                    .map(|record| relay_witness(&ctx.handle.api, &assoc, flow, record))
-                    .transpose()?;
-                let valid = || {
-                    running.load(Relaxed)
-                        && !ctx.stop.load(Relaxed)
-                        && ctx.owners.valid(flow, &owner)
-                };
-                let activity = Mutex::new(Instant::now());
-                thread::scope(|scope| -> io::Result<()> {
-                    let receiver = &assoc;
-                    let stats = &ctx.stats;
-                    let active = &activity;
-                    let sender =
-                        thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
-                            while valid() {
-                                match rx.recv_timeout(Duration::from_millis(100)) {
-                                    Ok(msg) if valid() => {
-                                        receiver.send(flow.remote, &msg)?;
-                                        grant.sent(msg.len());
-                                        *active.lock().unwrap() = Instant::now();
-                                        stats.proxy.fetch_add(1, Relaxed);
-                                    }
-                                    Err(mpsc::RecvTimeoutError::Timeout)
-                                        if active.lock().unwrap().elapsed() < IDLE =>
-                                    {
-                                        continue;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            Ok(())
-                        })?;
-                    let mut buf = vec![0; 65535];
-                    let received = (|| -> io::Result<()> {
-                        while valid() && !sender.is_finished() {
-                            match assoc.receive(&mut buf) {
-                                Ok((src, body)) if src == flow.remote && valid() => {
-                                    ctx.handle.deliver(flow, addr, body)?;
-                                    grant.received(body.len());
-                                    *activity.lock().unwrap() = Instant::now();
-                                    ctx.stats.replies.fetch_add(1, Relaxed);
-                                }
-                                Ok(_) => {
-                                    ctx.stats.stale.fetch_add(1, Relaxed);
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        Ok(())
-                    })();
-                    running.store(false, Relaxed);
-                    sender
-                        .join()
-                        .map_err(|_| io::Error::other("SOCKS sender stopped"))??;
-                    received
-                })?;
-                if let Some(observer) = witness.as_mut() {
-                    observer.finish()?
-                }
-                Ok(())
-            };
-            if let Err(e) = run() {
-                ctx.stats.error(e);
+        let (tx, rx) = Queue::new(64);
+        let task = Arc::new(DatagramRelay {
+            ctx,
+            addr,
+            flow,
+            binding: binding.clone(),
+            alive: alive.clone(),
+        });
+        workers.spawn(async move {
+            if let Err(e) = task.run(rx).await {
+                task.ctx.stats.error(e);
             }
-            running.store(false, Relaxed);
-        })?;
-        Ok((Self { tx, alive, binding }, worker))
+            task.alive.store(false, Relaxed);
+        });
+        Self { tx, alive, binding }
     }
 }
 impl Drop for Session {
@@ -307,7 +350,7 @@ impl Drop for Session {
 
 struct Router {
     ctx: Arc<Context>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Sessions,
     sessions: HashMap<Flow, Session>,
     decisions: HashMap<Flow, (Binding, Instant)>,
     epoch: u64,
@@ -318,10 +361,8 @@ impl Drop for Router {
         // Never block unrelated UDP packets on another session's shutdown.
         // Wait for outstanding workers only when the capture loop has stopped.
         self.sessions.clear();
-        for w in self.workers.drain(..) {
-            if w.join().is_err() {
-                self.ctx.stats.error("SOCKS5 worker stopped unexpectedly");
-            }
+        if let Err(e) = self.workers.finish() {
+            self.ctx.stats.error(e);
         }
     }
 }
@@ -402,17 +443,16 @@ impl Router {
                 }
                 return self.without_relay(blocked, &addr, packet);
             }
-            self.workers.retain(|w| !w.is_finished());
-            if self.workers.len() >= MAX_SESSIONS {
+            if self.workers.full()? {
+                self.ctx.stats.limited.fetch_add(1, Relaxed);
                 return Err(io::Error::other("UDP session limit reached"));
             }
-            let (session, worker) = Session::start(self.ctx.clone(), addr, flow, binding)?;
-            self.workers.push(worker);
+            let session = Session::start(&mut self.workers, self.ctx.clone(), addr, flow, binding);
             self.sessions.insert(flow, session);
         }
         self.sessions[&flow]
             .tx
-            .try_send(payload.to_owned())
+            .push(payload)
             .map_err(|_| io::Error::other("UDP queue full or closed"))
     }
 }
@@ -446,7 +486,7 @@ impl Relay {
             drop(Association::open_with(rules.server, rules.auth.as_ref())?);
         }
         let api = Api::load()?;
-        let mut filter = "outbound and !loopback and udp".to_string();
+        let mut filter = rules.capture_filter("udp");
         let mut meta = "protocol == 17".to_string();
         let mut observer = None;
         if let Some((ports, record)) = &test {
@@ -501,7 +541,7 @@ impl Relay {
         })?;
         let mut router = Router {
             ctx: context.clone(),
-            workers: Vec::new(),
+            workers: Sessions::new(MAX_SESSIONS)?,
             sessions: HashMap::new(),
             decisions: HashMap::new(),
             epoch: 0,

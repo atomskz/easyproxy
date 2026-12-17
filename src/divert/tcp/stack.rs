@@ -1,5 +1,6 @@
 //! One isolated IP endpoint per selected connection. No listening OS socket.
 use super::{Flow, parse};
+use crate::divert::tasks::Receiver;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{self, Checksum, Device, DeviceCapabilities, Medium},
@@ -10,12 +11,9 @@ use smoltcp::{
 use std::{
     collections::{VecDeque, hash_map::RandomState},
     hash::BuildHasher,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind},
     net::{Shutdown, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError},
-    },
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -70,6 +68,19 @@ pub(super) struct Stack {
 }
 impl Stack {
     pub fn new(flow: Flow, first: Vec<u8>) -> Self {
+        Self::with_capacity(flow, first, 64 * 1024)
+    }
+
+    pub fn reject(
+        flow: Flow,
+        first: Vec<u8>,
+        deliver: &mut impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // A closed endpoint only needs to emit a reset, never buffer a stream.
+        Self::with_capacity(flow, first, 1).abort(deliver)
+    }
+
+    fn with_capacity(flow: Flow, first: Vec<u8>, capacity: usize) -> Self {
         let mut link = Link::default();
         link.pending.push_back(first);
         let mut config = Config::new(HardwareAddress::Ip);
@@ -77,7 +88,7 @@ impl Stack {
         let mut iface = Interface::new(config, &mut link, Tick::from_millis(0));
         iface.update_ip_addrs(|ips| ips.push(IpCidr::new(flow.remote.ip().into(), 0)).unwrap());
         let mut sockets = SocketSet::new(vec![]);
-        let buffer = || SocketBuffer::new(vec![0; 128 * 1024]);
+        let buffer = || SocketBuffer::new(vec![0; capacity]);
         let mut socket = Socket::new(buffer(), buffer());
         socket.set_ack_delay(None);
         socket.set_nagle_enabled(false);
@@ -118,22 +129,27 @@ impl Stack {
         self.poll(deliver)
     }
 
-    pub fn relay(
+    pub async fn relay(
         &mut self,
-        mut stream: TcpStream,
+        stream: TcpStream,
         prefix: Vec<u8>,
-        rx: Receiver<Vec<u8>>,
+        mut rx: Receiver,
         stop: &AtomicBool,
         grant: &crate::divert::route::Grant,
         deliver: &mut impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
+        let stream = tokio::net::TcpStream::from_std(stream)?;
         let dest = self.flow.remote;
         self.socket().listen(dest).map_err(io::Error::other)?;
         let mut early = prefix.as_slice();
         let mut half_closed = false;
         let mut last = Instant::now();
+        let mut turns = 0;
         loop {
-            self.link.pending.extend(rx.try_iter().take(32));
+            for _ in 0..32 {
+                let Ok(packet) = rx.try_recv() else { break };
+                self.link.pending.push_back(packet.data);
+            }
             self.poll(deliver)?;
             let tcp = self.socket();
             if tcp.state() == State::Closed || (tcp.state() == State::TimeWait && !tcp.can_recv()) {
@@ -152,7 +168,7 @@ impl Stack {
             if tcp.can_recv() {
                 let sent = tcp
                     .recv(|data| {
-                        let result = stream.write(data);
+                        let result = stream.try_write(data);
                         (result.as_ref().copied().unwrap_or(0), result)
                     })
                     .map_err(io::Error::other)?;
@@ -173,7 +189,7 @@ impl Stack {
                     State::CloseWait | State::LastAck | State::Closing
                 )
             {
-                stream.shutdown(Shutdown::Write)?;
+                socket2::SockRef::from(&stream).shutdown(Shutdown::Write)?;
                 half_closed = true;
             }
             if tcp.can_send() {
@@ -185,7 +201,7 @@ impl Stack {
                 } else {
                     let got = tcp
                         .send(|space| {
-                            let result = stream.read(space);
+                            let result = stream.try_read(space);
                             (result.as_ref().copied().unwrap_or(0), result)
                         })
                         .map_err(io::Error::other)?;
@@ -205,12 +221,34 @@ impl Stack {
             }
             if progress {
                 last = Instant::now();
+                turns += 1;
+                if turns == 8 {
+                    tokio::task::yield_now().await;
+                    turns = 0;
+                }
                 continue;
             }
-            match rx.recv_timeout(Duration::from_millis(3)) {
-                Ok(packet) => self.link.pending.push_back(packet),
-                Err(RecvTimeoutError::Disconnected) => return self.abort(deliver),
-                Err(RecvTimeoutError::Timeout) => {}
+            turns = 0;
+            // Only request readiness in a direction that has room to advance.
+            // smoltcp still needs retransmission timers while the app is silent.
+            let read = tcp.can_send();
+            let write = tcp.can_recv();
+            let now = Tick::from_millis(self.start.elapsed().as_millis() as i64);
+            let check = Duration::from_millis(100);
+            let delay = self
+                .iface
+                .poll_delay(now, &self.sockets)
+                .map(Duration::from)
+                .unwrap_or(check)
+                .min(check);
+            tokio::select! {
+                packet = rx.recv() => match packet {
+                    Some(p) => self.link.pending.push_back(p.data),
+                    None => return self.abort(deliver),
+                },
+                result = stream.readable(), if read => result?,
+                result = stream.writable(), if write => result?,
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }

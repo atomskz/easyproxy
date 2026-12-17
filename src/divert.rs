@@ -2,8 +2,11 @@
 pub mod account;
 pub(crate) mod capture;
 mod identity;
+#[cfg(test)]
+mod load;
 mod packet_io;
 pub mod route;
+mod tasks;
 pub mod tcp;
 pub mod udp;
 use crate::vendor;

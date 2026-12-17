@@ -4,6 +4,7 @@
 
 ### Added
 
+- Run `scripts/load-test.ps1` for a local Windows load test covering SOCKS5, HTTP CONNECT, simultaneous TCP and UDP traffic, capacity limits and recovery after overload.
 - Update an older Windows service from **Settings** with a single administrator prompt. The update preserves the service owner and startup type and rolls back if the new service fails to start.
 - Set destination filters for individual apps by executable path or process name. **Exceptions** sends listed addresses directly. **Only listed** sends only matching addresses to the proxy.
 - Enter individual IPv4 or IPv6 addresses and CIDR subnets. **Bypass private networks** takes priority over both modes and is off by default.
@@ -12,6 +13,8 @@
 
 ### Changed
 
+- Raise the independent limits from 64 to 256 concurrent proxied TCP connections and 256 SOCKS5 UDP sessions. The CLI reports capacity rejections for each protocol.
+- Share asynchronous workers across active connections. Bound proxy handshakes and packet queues, reuse UDP buffers and wake TCP relays on socket activity or protocol timers.
 - Filter changes apply to new TCP connections and subsequent UDP packets without restarting routing. Established TCP connections keep their route, and traffic counters retain their totals. Direct destinations bypass the HTTP mode UDP block.
 - Disabling an app preserves its filters. The session total includes traffic from removed apps while individual counters for inactive apps use a bounded history.
 - The desktop app and service share one IPC implementation. The desktop app checks the service version and protocol before connecting and tells you which component needs updating.
