@@ -129,14 +129,14 @@ fn elevate(arguments: &str) -> io::Result<OwnedHandle> {
         Ok(OwnedHandle::from_raw_handle(info.hProcess))
     }
 }
-pub fn manage_service(install: bool) -> io::Result<()> {
-    let cmd = if install {
-        format!(
+pub fn manage_service(action: service::Action) -> io::Result<()> {
+    let cmd = match action {
+        service::Action::Install => format!(
             "--install-service {}",
             crate::divert::account::current_sid()?
-        )
-    } else {
-        "--remove-service".into()
+        ),
+        service::Action::Update => "--update-service".into(),
+        service::Action::Remove => "--remove-service".into(),
     };
     let child = elevate(&cmd)?;
     let mut code = 0;

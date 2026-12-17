@@ -20,6 +20,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("--direct-client") => easyproxy::tcp_test::client(true)?,
         Some("--service-traffic") => traffic()?,
+        Some("--outdated-service") => {
+            use ipc::service::{self, State};
+            assert_eq!(service::status()?, State::UpdateRequired);
+            for automatic in [false, true] {
+                assert_eq!(
+                    service::connect(automatic).unwrap_err().to_string(),
+                    service::UPDATE_REQUIRED
+                );
+            }
+            println!(
+                "PASS incompatible service detected before connecting or requesting elevation"
+            );
+        }
         Some("--without-service") => {
             assert_eq!(ipc::service::status()?, ipc::service::State::Missing);
             assert!(ipc::service::connect(false)?.is_none());

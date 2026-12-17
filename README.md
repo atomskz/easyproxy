@@ -105,7 +105,7 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - Changing a filter affects new TCP connections and subsequent UDP packets. Established TCP connections keep their original route. Only proxied traffic counts toward the app's totals. Turning off an app's rule preserves its filters.
 
 > [!NOTE]
-> Address filters are available in the development build. If you use the optional Windows service, install it from the same build as the desktop app.
+> Address filters are available in the development build. If you already use the optional Windows service, [update it from Settings](#updates-and-settings) before routing.
 
 ## Daily use
 
@@ -126,7 +126,11 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 
 ## Updates and settings
 
-The desktop app and the Windows service must use the same protocol. To update the service, stop routing, choose **Settings → Windows service → Uninstall**, then click **Install** in the new build.
+1. Stop routing and choose **Exit** from the tray menu. Extract the new archive with its `bin` and `vendor` folders together.
+2. Open `bin\easyproxy-gui.exe` once from the new location. If **Launch at Windows sign-in** is enabled, easyproxy updates the saved path automatically. This also applies when you move the folder without changing versions.
+3. If **Settings → Windows service** shows **Update required**, click **Update** and approve one administrator prompt. Wait for **Running**, then turn routing back on.
+
+The update keeps the existing service owner and Windows startup type. easyproxy checks the new files before stopping the service and restores the previous version if the new one fails to start. An incompatible service prevents routing until you update it. Sign-in never triggers an administrator prompt. If the service is newer than the app, open the matching or newer desktop release.
 
 The desktop app saves settings in `%LOCALAPPDATA%\easyproxy\settings.json`. If it cannot read the file, it leaves it unchanged and reports the error. To start fresh, rename the file, launch easyproxy again and configure the proxy and apps. Profiles that stored only an IPv6 switch require a new configuration.
 

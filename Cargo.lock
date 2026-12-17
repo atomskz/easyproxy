@@ -478,6 +478,7 @@ dependencies = [
  "ipnet",
  "raw-window-handle",
  "rfd",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

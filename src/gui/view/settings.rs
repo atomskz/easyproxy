@@ -1,4 +1,5 @@
 use super::*;
+use easyproxy::ipc::service::{Action, State as Service};
 
 // Reserve the full button height before laying out the first label.
 // Short titles share a left-aligned column, longer translations may grow.
@@ -57,7 +58,9 @@ impl Window {
         });
         ui.separator();
         self.startup_options(ui, p, &mut next);
-        self.service_settings(ui, p);
+        if let Some(action) = self.service_settings(ui, p) {
+            self.change_service(action);
+        }
         if next != self.config.prefs {
             self.dialog_error = self
                 .preferences(next)
@@ -67,7 +70,6 @@ impl Window {
     }
     fn startup_options(&self, ui: &mut Ui, p: Colors, next: &mut crate::config::Preferences) {
         let tr = translator(next.english);
-        use easyproxy::ipc::service::State as Service;
         let running = matches!(self.service, Ok(Service::Running(_)));
         ui.checkbox(
             &mut next.startup,
@@ -87,7 +89,10 @@ impl Window {
                 ui.selectable_value(&mut next.start_active, true, tr("Включено", "On"));
             });
         });
-        if next.startup && next.start_active {
+        if next.startup
+            && next.start_active
+            && !matches!(self.service, Ok(Service::UpdateRequired | Service::Newer))
+        {
             if !running {
                 ui.colored_label(
                     p.warn,
@@ -115,13 +120,18 @@ impl Window {
             }
         }
     }
-    fn service_settings(&mut self, ui: &mut Ui, p: Colors) {
+    pub(super) fn service_settings(&self, ui: &mut Ui, p: Colors) -> Option<Action> {
         let tr = translator(self.config.prefs.english);
-        use easyproxy::ipc::service::State as Service;
-        let installed = matches!(self.service, Ok(Service::Running(_) | Service::Stopped));
+        let missing = matches!(self.service, Ok(Service::Missing));
+        let update = matches!(self.service, Ok(Service::UpdateRequired));
+        let busy = self.service_job.is_some();
+        let allowed = !busy && self.service.is_ok() && self.state == State::Idle;
+        let mut selected = None;
         ui.separator();
         let (label, color) = match &self.service {
             Ok(Service::Running(_)) => (tr("Работает", "Running"), GREEN),
+            Ok(Service::UpdateRequired) => (tr("Нужно обновить", "Update required"), p.warn),
+            Ok(Service::Newer) => (tr("Версия новее", "Newer version"), p.warn),
             Ok(Service::Stopped) => (tr("Остановлена", "Stopped"), p.warn),
             Ok(Service::Missing) => (tr("Не установлена", "Not installed"), p.sub),
             Err(_) => (tr("Недоступна", "Unavailable"), p.warn),
@@ -132,15 +142,15 @@ impl Window {
             |ui| {
                 ui.colored_label(color, label);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let busy = self.service_job.is_some();
-                    let action = if installed {
-                        tr("Удалить", "Uninstall")
-                    } else {
-                        tr("Установить", "Install")
-                    };
-                    let allowed = !busy && self.service.is_ok() && self.state == State::Idle;
-                    if ui.add_enabled(allowed, Button::new(action)).clicked() {
-                        self.change_service(!installed);
+                    if !update {
+                        let (action, text) = if missing || self.service.is_err() {
+                            (Action::Install, tr("Установить", "Install"))
+                        } else {
+                            (Action::Remove, tr("Удалить", "Uninstall"))
+                        };
+                        if ui.add_enabled(allowed, Button::new(text)).clicked() {
+                            selected = Some(action);
+                        }
                     }
                     if busy {
                         ui.spinner();
@@ -148,8 +158,33 @@ impl Window {
                 });
             },
         );
+        if update {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(allowed, |ui| {
+                    if ui.button(tr("Удалить", "Uninstall")).clicked() {
+                        selected = Some(Action::Remove);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button =
+                            Button::new(RichText::new(tr("Обновить", "Update")).color(WHITE))
+                                .fill(BLUE);
+                        if ui.add(button).clicked() {
+                            selected = Some(Action::Update);
+                        }
+                    });
+                });
+            });
+        }
         if let Err(e) = &self.service {
             ui.colored_label(p.warn, e);
+        } else if matches!(self.service, Ok(Service::Newer)) {
+            ui.colored_label(
+                p.warn,
+                tr(
+                    "Обновите приложение easyproxy.",
+                    "Update the easyproxy desktop app.",
+                ),
+            );
         }
         if self.state != State::Idle {
             ui.colored_label(
@@ -159,8 +194,17 @@ impl Window {
                     "Stop routing to change the service.",
                 ),
             );
-        } else if !installed {
-            ui.colored_label(p.sub,tr("Установите службу один раз с правами администратора для запуска без запроса UAC.","Install once as administrator to start routing without further UAC prompts."));
+        } else if update {
+            ui.colored_label(p.sub, tr(
+                "Для перенаправления обновите службу. Windows запросит права администратора один раз.",
+                "Update the service to use routing. Windows will ask for administrator approval once.",
+            ));
+        } else if missing {
+            ui.colored_label(p.sub, tr(
+                "Установите службу один раз с правами администратора для запуска без запроса UAC.",
+                "Install once as administrator to start routing without further UAC prompts.",
+            ));
         }
+        selected
     }
 }

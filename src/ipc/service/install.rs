@@ -1,5 +1,7 @@
-//! Elevated install/uninstall. Never register an executable in the build tree.
-use super::{Handle, NAME, SERVICE_ARG, Security, State, status, valid_sid, wide};
+//! Elevated service management. Never register an executable in the build tree.
+use super::{
+    Handle, NAME, Registration, Security, State, registration::IMAGE, status, valid_sid, wide,
+};
 use crate::vendor::{self, DIR as VENDOR, FILES};
 use std::{
     env,
@@ -20,9 +22,8 @@ use windows_sys::{
     core::w,
 };
 
-const IMAGE: &str = r"bin\easyproxy-service.exe";
 const DIRS: [&str; 4] = ["bin", "vendor", VENDOR, r"vendor\WinDivert-2.2.2-A\x64"];
-fn root() -> io::Result<PathBuf> {
+pub(super) fn root() -> io::Result<PathBuf> {
     // Resolve the machine Program Files location independently of user environment variables.
     // SAFETY: The shell returns a nul-terminated string owned by the caller via CoTaskMem.
     unsafe {
@@ -38,9 +39,6 @@ fn root() -> io::Result<PathBuf> {
         CoTaskMemFree(path.cast());
         Ok(dir.join("easyproxy"))
     }
-}
-fn command(dir: &Path, sid: &str) -> String {
-    format!("\"{}\" {SERVICE_ARG} {sid}", dir.join(IMAGE).display())
 }
 fn put(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create_new(dest)?;
@@ -60,16 +58,20 @@ fn stage(dir: &Path) -> io::Result<()> {
     }
     put(&dir.join(IMAGE), &fs::read(exe)?)
 }
-fn cleanup(dir: &Path) -> io::Result<()> {
-    // Do not traverse reparse points or recursively delete a directory.
-    for d in std::iter::once(dir.to_path_buf()).chain(DIRS.map(|p| dir.join(p))) {
-        match fs::symlink_metadata(d) {
-            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-                return Err(io::Error::other("unexpected reparse point"));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+fn check_directory(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            Err(io::Error::other("unexpected reparse point"))
         }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+fn cleanup(dir: &Path, keep_dir: bool) -> io::Result<()> {
+    // Do not traverse reparse points or recursively delete a directory.
+    check_directory(dir)?;
+    for d in DIRS {
+        check_directory(&dir.join(d))?;
     }
     for path in std::iter::once(dir.join(IMAGE)).chain(FILES.map(|p| dir.join(VENDOR).join(p))) {
         let start = Instant::now();
@@ -88,7 +90,7 @@ fn cleanup(dir: &Path) -> io::Result<()> {
         .into_iter()
         .rev()
         .map(|p| dir.join(p))
-        .chain([dir.to_path_buf()])
+        .chain((!keep_dir).then(|| dir.to_path_buf()))
     {
         if let Err(e) = fs::remove_dir(path)
             && e.kind() != io::ErrorKind::NotFound
@@ -116,7 +118,7 @@ fn wait(service: &Handle, state: u32) -> io::Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
 }
-fn stop_and_delete(service: &Handle) -> io::Result<()> {
+fn stop(service: &Handle) -> io::Result<()> {
     let state = service.query()?.dwCurrentState;
     if !matches!(state, SERVICE_STOPPED | SERVICE_STOP_PENDING)
         // SAFETY: The handle has stop access and the status buffer is writable for the call.
@@ -130,16 +132,26 @@ fn stop_and_delete(service: &Handle) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    wait(service, SERVICE_STOPPED)?;
+    wait(service, SERVICE_STOPPED)
+}
+fn stop_and_delete(service: &Handle) -> io::Result<()> {
+    stop(service)?;
     // SAFETY: The stopped service handle was opened with DELETE access.
     if unsafe { DeleteService(service.0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
-fn create(dir: &Path, sid: &str) -> io::Result<()> {
+fn start(service: &Handle) -> io::Result<()> {
+    // SAFETY: The service has start access and no argument vector is supplied.
+    if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    wait(service, SERVICE_RUNNING)
+}
+fn create(registration: &Registration) -> io::Result<()> {
     let manager = Handle::manager(SC_MANAGER_CREATE_SERVICE)?;
-    let cmd = wide(command(dir, sid));
+    let cmd = wide(registration.command());
     // SAFETY: All strings are nul-terminated. SCM copies the command before returning.
     let service = Handle::wrap(unsafe {
         CreateServiceW(
@@ -158,17 +170,32 @@ fn create(dir: &Path, sid: &str) -> io::Result<()> {
             ptr::null(),
         )
     })?;
-    // SAFETY: The service has start access and no argument vector is supplied.
-    let result = if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        wait(&service, SERVICE_RUNNING)
-    };
+    let result = start(&service);
     if result.is_err() {
         stop_and_delete(&service)?;
     }
     result
 }
+fn create_directory(dir: &Path) -> io::Result<()> {
+    // Refuse to repurpose any existing directory. Create destination files
+    // with an inherited protected ACL, rather than copying the build ACL.
+    let acl = Security::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
+    // SAFETY: Both the path and the descriptor referenced by the attributes remain live.
+    if unsafe { CreateDirectoryW(wide(dir).as_ptr(), &acl.attributes()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn prepare(registration: &Registration) -> io::Result<()> {
+    create_directory(&registration.dir)?;
+    if let Err(e) = stage(&registration.dir) {
+        cleanup(&registration.dir, false)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn install(sid: &str) -> io::Result<()> {
     if !valid_sid(sid) {
         return Err(io::Error::other("invalid service owner"));
@@ -176,51 +203,94 @@ pub fn install(sid: &str) -> io::Result<()> {
     if status()? != State::Missing {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
-    let dir = root()?;
-    // Refuse to repurpose any existing directory. Create destination files
-    // with an inherited protected ACL, rather than copying the build ACL.
-    let acl = Security::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
-    // SAFETY: Both the path and the descriptor referenced by the attributes remain live.
-    if unsafe { CreateDirectoryW(wide(&dir).as_ptr(), &acl.attributes()) } == 0 {
-        return Err(io::Error::last_os_error());
+    let root = root()?;
+    let new = Registration::current(&root, sid);
+    create_directory(&root)?;
+    if let Err(e) = prepare(&new) {
+        fs::remove_dir(&root)?;
+        return Err(e);
     }
-    let result = stage(&dir).and_then(|_| create(&dir, sid));
+    let result = create(&new);
     if result.is_err() && matches!(status(), Ok(State::Missing)) {
-        cleanup(&dir)?;
+        cleanup(&new.dir, false)?;
+        fs::remove_dir(root)?;
     }
     result
 }
-pub fn remove() -> io::Result<()> {
-    let dir = root()?;
-    let service = Handle::open(SERVICE_QUERY_CONFIG | DELETE | SERVICE_STOP)?;
-    let mut buf = [0usize; 1024];
-    let mut needed = 0;
-    let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    // Only remove the service registered with our exact, quoted Program Files path.
-    // SAFETY: The aligned buffer owns the configuration and its strings until the check ends.
-    unsafe {
-        if QueryServiceConfigW(service.0, config, size_of_val(&buf) as u32, &mut needed) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let image = (*config).lpBinaryPathName;
-        if image.is_null() {
-            return Err(io::Error::other("missing service executable"));
-        }
-        let mut len = 0;
-        while *image.add(len) != 0 {
-            len += 1;
-        }
-        let existing = String::from_utf16_lossy(std::slice::from_raw_parts(image, len));
-        if !existing
-            .strip_prefix(&command(&dir, ""))
-            .is_some_and(valid_sid)
-        {
-            return Err(io::Error::other("unexpected service executable"));
-        }
+
+fn set_image(service: &Handle, registration: &Registration) -> io::Result<()> {
+    let cmd = wide(registration.command());
+    // SAFETY: SCM copies the command synchronously. All other settings are unchanged.
+    if unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            cmd.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+pub fn update() -> io::Result<()> {
+    let root = root()?;
+    check_directory(&root)?;
+    let service =
+        Handle::open(SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP)?;
+    let old = Registration::read(&service, &root)?;
+    if !old.compare().is_lt() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    check_directory(&old.dir)?;
+    let new = Registration::current(&root, &old.owner);
+    let running = match service.query()?.dwCurrentState {
+        SERVICE_RUNNING => true,
+        SERVICE_STOPPED => false,
+        _ => return Err(io::Error::from(io::ErrorKind::ResourceBusy)),
+    };
+
+    // Stage and verify the whole package before interrupting the previous service.
+    prepare(&new)?;
+    if let Err(e) = stop(&service) {
+        cleanup(&new.dir, false)?;
+        return Err(e);
+    }
+    let switch = set_image(&service, &new).and_then(|()| start(&service));
+    if let Err(error) = switch {
+        // Keep both copies until the SCM points back to the original executable.
+        stop(&service)?;
+        set_image(&service, &old)?;
+        let restart = if running { start(&service) } else { Ok(()) };
+        cleanup(&new.dir, false)?;
+        restart?;
+        return Err(error);
+    }
+    // Older releases stored bin and vendor directly inside the shared root.
+    cleanup(&old.dir, old.dir == root)
+}
+
+pub fn remove() -> io::Result<()> {
+    let root = root()?;
+    check_directory(&root)?;
+    let service = Handle::open(SERVICE_QUERY_CONFIG | DELETE | SERVICE_STOP)?;
+    let installed = Registration::read(&service, &root)?;
     stop_and_delete(&service)?;
     drop(service);
-    cleanup(&dir)
+    cleanup(&installed.dir, false)?;
+    if installed.dir != root {
+        fs::remove_dir(root)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,7 +312,7 @@ mod tests {
             }
             Ok(())
         });
-        cleanup(&dir)?;
+        cleanup(&dir, false)?;
         assert!(!dir.exists());
         result
     }

@@ -69,7 +69,7 @@ struct Window {
     config: Config,
     desktop: desktop::Desktop,
     service: Result<ipc::service::State, String>,
-    service_job: Option<Receiver<std::io::Result<()>>>,
+    service_job: Option<ServiceJob>,
     service_check: Instant,
     login: easyproxy::socks::Credentials,
     dialog_error: Option<String>,
@@ -93,6 +93,10 @@ struct Window {
     started: Option<Instant>,
     elapsed: Duration,
     save_at: Option<Instant>,
+}
+struct ServiceJob {
+    action: ipc::service::Action,
+    result: Receiver<std::io::Result<()>>,
 }
 // A hidden Win32 window may never receive a repaint. Its native timer and
 // the visible eframe UI drive the same controller on the same thread.
@@ -158,12 +162,13 @@ impl Window {
             elapsed: Duration::ZERO,
             save_at: None,
         };
-        if startup {
-            if matches!(window.service, Ok(ipc::service::State::Missing)) {
-                window.fail(ipc::service::REQUIRED);
-            } else {
-                window.start(true);
-            }
+        use ipc::service::{self, State as Service};
+        match window.service {
+            Ok(Service::UpdateRequired) => window.fail(service::UPDATE_REQUIRED),
+            Ok(Service::Newer) => window.fail(service::NEWER_SERVICE),
+            Ok(Service::Missing) if startup => window.fail(service::REQUIRED),
+            _ if startup => window.start(true),
+            _ => {}
         }
         window
     }
@@ -226,16 +231,16 @@ impl Window {
         });
         self.update_list(next);
     }
-    fn change_service(&mut self, install: bool) {
+    fn change_service(&mut self, action: ipc::service::Action) {
         if !self.editable() || self.state != State::Idle {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.service_job = Some(rx);
+        self.service_job = Some(ServiceJob { action, result: rx });
         self.dialog_error = None;
         self.notice = None;
         thread::spawn(move || {
-            let _ = tx.send(ipc::manage_service(install));
+            let _ = tx.send(ipc::manage_service(action));
         });
     }
     fn tick(&mut self) {
@@ -252,39 +257,60 @@ impl Window {
     }
 
     fn poll_service(&mut self) {
-        let finished = self.service_job.as_ref().and_then(|r| match r.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err(std::io::Error::other("service setup interrupted")))
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
+        use ipc::service::{Action, State as Service};
+        let finished = self.service_job.as_ref().and_then(|job| {
+            let result = match job.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(std::io::Error::other("service setup interrupted"))
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+            };
+            Some((job.action, result))
         });
         if finished.is_some()
-            || (matches!(self.dialog, Some(Dialog::Settings))
+            || (self.service_job.is_none()
+                && matches!(self.dialog, Some(Dialog::Settings))
                 && self.service_check.elapsed() > Duration::from_secs(2))
         {
             self.service = ipc::service::status().map_err(|e| e.to_string());
             self.service_check = Instant::now();
         }
-        if let Some(result) = finished {
+        if let Some((action, result)) = finished {
             self.service_job = None;
             let tr = lang::translator(self.config.prefs.english);
-            let error = match result {
-                Ok(_) => None,
+            let text = match result {
+                Ok(()) => {
+                    if action == Action::Update && matches!(self.service, Ok(Service::Running(_))) {
+                        self.notice = Some((
+                            tr("Служба Windows обновлена", "Windows service updated").to_owned(),
+                            false,
+                        ));
+                    }
+                    return;
+                }
                 Err(e) if e.raw_os_error() == Some(1223) => {
-                    Some(tr("Действие отменено", "Action cancelled").to_string())
+                    tr("Действие отменено", "Action cancelled").to_string()
                 }
-                Err(e) => Some(format!(
-                    "{} · {e}",
-                    tr("Ошибка настройки службы", "Service setup failed")
-                )),
+                Err(e) => {
+                    let summary = match (action, &self.service) {
+                        (Action::Update, Ok(Service::UpdateRequired)) => tr(
+                            "Не удалось обновить службу. Сохранена прежняя версия.",
+                            "Service update failed. The previous version is still installed.",
+                        ),
+                        (Action::Update, Ok(Service::Running(_))) => tr(
+                            "Служба обновлена. Не удалось удалить старые файлы.",
+                            "Service updated. Could not remove the old files.",
+                        ),
+                        _ => tr("Ошибка настройки службы", "Service setup failed"),
+                    };
+                    format!("{summary} · {e}")
+                }
             };
-            if let Some(text) = error {
-                if matches!(self.dialog, Some(Dialog::Settings)) {
-                    self.dialog_error = Some(text);
-                } else {
-                    self.fail(text);
-                }
+            if matches!(self.dialog, Some(Dialog::Settings)) {
+                self.dialog_error = Some(text);
+            } else {
+                self.fail(text);
             }
         }
     }
@@ -387,6 +413,7 @@ fn main() {
     let operation = match action.as_deref() {
         Some(ipc::service::SERVICE_ARG) => Some(ipc::service::dispatch()),
         Some("--install-service") => Some(ipc::service::install(&args.next().unwrap_or_default())),
+        Some("--update-service") => Some(ipc::service::update()),
         Some("--remove-service") => Some(ipc::service::remove()),
         _ => None,
     };
@@ -403,9 +430,6 @@ fn main() {
         return;
     }
     let startup = action.as_deref() == Some("--startup");
-    if desktop::restore_existing(startup) {
-        return;
-    }
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(e) => {
@@ -424,9 +448,34 @@ fn main() {
     if launch == config::Launch::Skip {
         return;
     }
+    // A previous copy may still own the tray icon after a portable upgrade.
+    // Refresh the path before handing the window back to that instance.
+    let startup_error = desktop::refresh_startup(config.prefs.startup, startup)
+        .err()
+        .map(|e| {
+            let tr = lang::translator(config.prefs.english);
+            format!(
+                "{} · {}",
+                tr("Не удалось обновить автозапуск", "Could not update startup"),
+                lang::message(&e.to_string(), config.prefs.english)
+            )
+        });
+    if desktop::restore_existing(startup) {
+        if let Some(error) = startup_error {
+            rfd::MessageDialog::new()
+                .set_title("easyproxy")
+                .set_description(error)
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        }
+        return;
+    }
     config.prefs.scale = config.prefs.scale.clamp(80, 140);
     let scale = config.prefs.scale as f32 / 100.;
     let mut window = Window::new(config, launch == config::Launch::Active);
+    if let Some(error) = startup_error {
+        window.fail(error);
+    }
     if window.config.prefs.launch_in_tray(startup) {
         let english = window.config.prefs.english;
         let mut desktop = std::mem::take(&mut window.desktop);

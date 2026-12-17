@@ -191,6 +191,61 @@ fn text_center(output: &FullOutput, text: &str) -> Pos2 {
 }
 
 #[test]
+fn service_update_button_only_requests_an_update() {
+    use easyproxy::ipc::service::{Action, State as Service};
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut app = Window::new(Config::default(), false);
+    app.service = Ok(Service::UpdateRequired);
+    let render = |events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+            events,
+            ..Default::default()
+        };
+        let mut selected = None;
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(408.);
+                selected = app.service_settings(ui, Colors::new(false));
+            });
+        });
+        (output, selected)
+    };
+    let (output, action) = render(vec![]);
+    assert_eq!(action, None);
+    for (name, expected) in [("Update", Action::Update), ("Uninstall", Action::Remove)] {
+        let (_, action) = render(click(text_center(&output, name)));
+        assert_eq!(action, Some(expected));
+    }
+}
+
+#[test]
+fn service_update_keeps_both_actions_visible_and_blocks_changes_while_routing() {
+    use easyproxy::ipc::service::State as Service;
+    for (english, status, update, uninstall) in [
+        (true, "Update required", "Update", "Uninstall"),
+        (false, "Нужно обновить", "Обновить", "Удалить"),
+    ] {
+        let (ctx, mut app, _) = open(Dialog::Settings);
+        app.config.prefs.english = english;
+        app.service = Ok(Service::UpdateRequired);
+        app.config.prefs.startup = true;
+        app.config.prefs.start_active = true;
+        app.state = State::Running;
+        frame(&ctx, &mut app, 1., vec![]);
+        let output = frame(&ctx, &mut app, 1.2, vec![]);
+        let rect = ctx.memory(|m| m.area_rect(Id::new("popup")).unwrap());
+        let button = text_rect(&output, update);
+        assert!(rect.contains_rect(button));
+        assert!(button.top() > text_rect(&output, status).bottom());
+        assert!(button.left() > text_rect(&output, uninstall).right());
+        frame(&ctx, &mut app, 1.4, click(button.center()));
+        assert!(app.service_job.is_none());
+    }
+}
+
+#[test]
 fn version_fits_between_title_and_settings_at_minimum_width() {
     let ctx = Context::default();
     fonts(&ctx);

@@ -33,6 +33,14 @@ pub fn message(text: &str, english: bool) -> String {
 
 const MESSAGES: &[(&str, &str)] = &[
     (
+        "Обновите службу Windows в настройках",
+        super::ipc::service::UPDATE_REQUIRED,
+    ),
+    (
+        "Служба новее. Обновите приложение easyproxy",
+        super::ipc::service::NEWER_SERVICE,
+    ),
+    (
         "Служба недоступна. Переустановите службу Windows в настройках",
         super::ipc::service::PIPE_MISSING,
     ),

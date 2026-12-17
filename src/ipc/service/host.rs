@@ -1,6 +1,6 @@
 //! Single local client. The service is idle at boot. No capture until Start.
 use super::super::{Event, MAX_REPLY, MAX_REQUEST, run_worker, send};
-use super::{NAME, PIPE, Security, valid_sid, wide};
+use super::{NAME, Security, pipe_name, valid_sid, wide};
 use crate::divert::account::Client;
 use std::{
     fs::File,
@@ -91,7 +91,7 @@ fn serve() -> io::Result<()> {
         .nth(2)
         .filter(|s| valid_sid(s))
         .ok_or_else(|| io::Error::other("missing service owner"))?;
-    let mut pipe = listen(PIPE, &owner)?;
+    let mut pipe = listen(&pipe_name(), &owner)?;
     let h = pipe.as_raw_handle();
     report(SERVICE_RUNNING, 0);
     while !STOP.load(Ordering::Acquire) {

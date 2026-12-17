@@ -4,6 +4,7 @@
 
 ### Added
 
+- Update an older Windows service from **Settings** with a single administrator prompt. The update preserves the service owner and startup type and rolls back if the new service fails to start.
 - Set destination filters for individual apps by executable path or process name. **Exceptions** sends listed addresses directly. **Only listed** sends only matching addresses to the proxy.
 - Enter individual IPv4 or IPv6 addresses and CIDR subnets. **Bypass private networks** takes priority over both modes and is off by default.
 - Open **Address filters** from the app's **…** menu or click the blue funnel next to a filtered app. The English and Russian interfaces explain both modes and validate entries.
@@ -13,11 +14,12 @@
 
 - Filter changes apply to new TCP connections and subsequent UDP packets without restarting routing. Established TCP connections keep their route, and traffic counters retain their totals. Direct destinations bypass the HTTP mode UDP block.
 - Disabling an app preserves its filters. The session total includes traffic from removed apps while individual counters for inactive apps use a bounded history.
-- The desktop app and service share one IPC implementation. Reinstall the optional Windows service from the same build in **Settings**.
+- The desktop app and service share one IPC implementation. The desktop app checks the service version and protocol before connecting and tells you which component needs updating.
 - The application list renders visible rows only. Process names and paths are deduplicated without regard to case.
 
 ### Fixed
 
+- Refresh the Windows sign-in command when launching easyproxy manually from a new location with startup enabled.
 - Preserve unreadable settings files and report the problem before starting the desktop app.
 - Keep routing with the last accepted rules when an update exceeds the IPC size limit.
 - Release the proxy check controls if the background check stops unexpectedly. Keep unrelated settings changes when a pending app update completes.

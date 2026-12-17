@@ -17,7 +17,7 @@ use windows_sys::{
 };
 
 mod startup;
-pub use startup::register;
+pub use startup::{refresh_startup, register};
 
 const CALLBACK: u32 = WM_APP + 187;
 const END_TRAY_START: u32 = WM_APP + 188;

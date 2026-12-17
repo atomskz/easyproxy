@@ -26,13 +26,20 @@ use windows_sys::{
 };
 mod host;
 mod install;
+mod registration;
 pub(super) use host::await_message;
 pub use host::dispatch;
-pub use install::{install, remove};
+pub use install::{install, remove, update};
+use registration::Registration;
 
 const NAME: *const u16 = w!("EasyProxyRouting");
-const PIPE: &str = r"\\.\pipe\easyproxy-routing-v3";
+const PROTOCOL: u32 = 3;
+fn pipe_name() -> String {
+    format!(r"\\.\pipe\easyproxy-routing-v{PROTOCOL}")
+}
 pub const SERVICE_ARG: &str = "--service-v1";
+pub const UPDATE_REQUIRED: &str = "Update the Windows service in Settings";
+pub const NEWER_SERVICE: &str = "The service is newer. Update the desktop app";
 pub const PIPE_MISSING: &str = "Service unavailable. Reinstall the Windows service in Settings";
 pub const REQUIRED: &str = "Install the Windows service in Settings for automatic routing";
 pub const UNAVAILABLE: &str = "The easyproxy service is not running";
@@ -128,17 +135,30 @@ impl Handle {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Missing,
+    UpdateRequired,
+    Newer,
     Stopped,
     Running(u32),
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Install,
+    Update,
+    Remove,
+}
 pub fn status() -> io::Result<State> {
-    let handle = match Handle::open(0) {
+    let handle = match Handle::open(SERVICE_QUERY_CONFIG) {
         Ok(h) => h,
         Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {
             return Ok(State::Missing);
         }
         Err(e) => return Err(e),
     };
+    match Registration::read(&handle, &install::root()?)?.compare() {
+        std::cmp::Ordering::Less => return Ok(State::UpdateRequired),
+        std::cmp::Ordering::Greater => return Ok(State::Newer),
+        std::cmp::Ordering::Equal => {}
+    }
     let s = handle.query()?;
     Ok(
         if s.dwCurrentState == SERVICE_RUNNING && s.dwProcessId != 0 {
@@ -160,15 +180,18 @@ fn open_pipe(name: &str) -> io::Result<File> {
 /// Identification-only QoS also prevents the server from impersonating the caller.
 pub fn connect(required: bool) -> io::Result<Option<File>> {
     let start = Instant::now();
+    let pipe = pipe_name();
     loop {
         match status().map_err(|e| io::Error::other(format!("SCM · {e}")))? {
             State::Missing if !required => return Ok(None),
             State::Missing => return Err(io::Error::other(REQUIRED)),
+            State::UpdateRequired => return Err(io::Error::other(UPDATE_REQUIRED)),
+            State::Newer => return Err(io::Error::other(NEWER_SERVICE)),
             State::Stopped if start.elapsed() > Duration::from_secs(8) => {
                 return Err(io::Error::other(UNAVAILABLE));
             }
             State::Stopped => {}
-            State::Running(pid) => match open_pipe(PIPE) {
+            State::Running(pid) => match open_pipe(&pipe) {
                 Ok(file) => {
                     let mut actual = 0;
                     // SAFETY: The connected File owns the pipe and actual is a writable process ID.
