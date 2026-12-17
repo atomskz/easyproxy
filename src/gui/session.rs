@@ -1,6 +1,7 @@
 //! Desktop routing lifecycle. Only the worker acknowledges active rules.
-use super::{Dialog, Item, RoutingAction, State, Usage, Window, check, desktop};
+use super::{Dialog, Item, LogEvent, RoutingAction, State, Usage, Window, check, desktop};
 use easyproxy::{
+    divert::route::Snapshot,
     ipc::{Command, Event},
     proxy::Endpoint,
 };
@@ -70,6 +71,7 @@ impl Window {
             }
         } else {
             self.config.apps = next;
+            self.journal.record(LogEvent::RulesUpdated);
             self.save();
         }
     }
@@ -79,12 +81,12 @@ impl Window {
         let server = match self.config.server() {
             Ok(s) => s,
             Err(e) => {
-                self.fail(e);
+                self.report_failure(LogEvent::InvalidProxy, e);
                 return;
             }
         };
         if !self.config.apps.iter().any(|app| app.enabled) {
-            self.fail("Сначала выберите приложение");
+            self.report_failure(LogEvent::NoApps, "Сначала выберите приложение");
             return;
         }
         if self.save_at.is_some() {
@@ -97,6 +99,7 @@ impl Window {
         } else {
             self.notice = None;
             self.state = State::Waiting;
+            self.journal.record(LogEvent::Waiting);
             let timeout = require_service.then_some(Duration::from_secs(30));
             self.waiting = Some(wait_for_proxy(server, timeout));
         }
@@ -108,12 +111,13 @@ impl Window {
         let login = match self.config.session_login(server) {
             Ok(login) => login,
             Err(error) => {
-                self.fail(error);
+                self.report_failure(LogEvent::LoginFailed, error);
                 return;
             }
         };
         self.notice = None;
         self.state = State::Starting;
+        self.journal.record(LogEvent::Starting(mode));
         self.worker = Some((self.connect)(
             Command::Start(mode, server, paths, login),
             require_service,
@@ -128,12 +132,13 @@ impl Window {
             return true;
         }
         self.offline();
-        self.fail("Нет связи с сетевым процессом");
+        self.report_failure(LogEvent::WorkerLost, "Нет связи с сетевым процессом");
         false
     }
     pub(super) fn stop(&mut self) {
         if self.waiting.take().is_some() {
             self.state = State::Idle;
+            self.journal.record(LogEvent::Cancelled);
             return;
         }
         if self.dispatch(Command::Stop) {
@@ -151,7 +156,7 @@ impl Window {
         let server = match self.config.server() {
             Ok(s) => s,
             Err(e) => {
-                self.fail(e);
+                self.report_failure(LogEvent::InvalidProxy, e);
                 return;
             }
         };
@@ -168,8 +173,15 @@ impl Window {
     fn accept_pending(&mut self) {
         if let Some(apps) = self.pending.take() {
             self.config.apps = apps;
+            self.journal.record(LogEvent::RulesUpdated);
             self.save();
         }
+    }
+
+    fn sample(&mut self, snapshot: Snapshot) {
+        self.journal
+            .observe(self.usage.diagnostics, snapshot.diagnostics);
+        self.usage.sample(snapshot, Instant::now());
     }
 
     pub(super) fn poll_routing(&mut self) {
@@ -182,14 +194,14 @@ impl Window {
                         Ok(server) => self.start_resolved(server, require_service),
                         Err(error) => {
                             self.state = State::Idle;
-                            self.fail(error);
+                            self.report_failure(LogEvent::ProxyUnavailable, error);
                         }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.waiting = None;
                     self.state = State::Idle;
-                    self.fail("Прокси недоступен.");
+                    self.report_failure(LogEvent::ProxyUnavailable, "Прокси недоступен.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -210,25 +222,32 @@ impl Window {
                         self.usage = Usage::default();
                         self.started = Some(Instant::now());
                         self.elapsed = Duration::ZERO;
+                        self.journal.record(LogEvent::Started);
                     }
                     self.accept_pending();
-                    self.usage.sample(s, Instant::now());
+                    self.sample(s);
                     self.state = State::Running;
                 }
-                Event::Sample(s) => self.usage.sample(s, Instant::now()),
+                Event::Sample(s) => self.sample(s),
                 Event::Rejected(e) => {
                     self.pending = None;
                     self.state = State::Running;
-                    self.fail(format!("Список не изменён. {e}"));
+                    self.report_failure(LogEvent::RulesRejected, format!("Список не изменён. {e}"));
                 }
                 Event::Failed(e) => {
+                    let reason = if self.state == State::Starting {
+                        LogEvent::StartFailed
+                    } else {
+                        LogEvent::WorkerLost
+                    };
                     self.offline();
-                    self.fail(e);
+                    self.report_failure(reason, e);
                 }
                 Event::Stopped(s) => {
-                    self.usage.sample(s, Instant::now());
+                    self.sample(s);
                     self.accept_pending();
                     self.offline();
+                    self.journal.record(LogEvent::Stopped);
                 }
             }
         }
@@ -300,5 +319,75 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn session_diagnostics_are_deltas_and_never_copy_worker_messages() {
+        use crate::{Config, Controller};
+        use easyproxy::divert::route::Diagnostics;
+        let mut app = Window::new(Config::default(), false);
+        app.journal.clear();
+        let (commands, _rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        app.worker = Some(Controller { commands, events });
+        app.state = State::Starting;
+        let mut s = Snapshot {
+            active_tcp: 6,
+            active_udp: 9,
+            archived: [10, 11],
+            diagnostics: Diagnostics {
+                unknown: 5,
+                blocked: 4,
+                tcp_errors: 2,
+                udp_errors: 3,
+                tcp_limited: 1,
+                udp_limited: 2,
+            },
+            ..Default::default()
+        };
+        tx.send(Event::Applied(s.clone())).unwrap();
+        tx.send(Event::Sample(s.clone())).unwrap();
+        app.poll_routing();
+        let text = app.journal.copy_text(true);
+        assert_eq!(text.lines().count(), 7);
+        assert!(text.contains("TCP errors · +2"));
+        assert!(text.contains("UDP capacity rejections · +2"));
+        assert!(text.contains("Unknown owner · +5"));
+        assert_eq!((app.usage.active_tcp, app.usage.active_udp), (6, 9));
+        app.journal.clear();
+        tx.send(Event::Sample(s.clone())).unwrap();
+        app.poll_routing();
+        assert!(app.journal.entries().is_empty());
+        s.diagnostics.udp_errors += 1;
+        s.active_tcp = 4;
+        tx.send(Event::Sample(s.clone())).unwrap();
+        tx.send(Event::Rejected("secret-proxy.example.org".into()))
+            .unwrap();
+        app.poll_routing();
+        assert_eq!((app.usage.active_tcp, app.usage.active_udp), (4, 9));
+        assert_eq!(app.journal.entries().len(), 2);
+        assert!(app.journal.copy_text(false).contains("Ошибки UDP · +1"));
+        tx.send(Event::Failed("secret-user:secret-password".into()))
+            .unwrap();
+        app.poll_routing();
+        assert_eq!((app.usage.active_tcp, app.usage.active_udp), (0, 0));
+        assert_eq!(app.usage.total, [10, 11]);
+        assert_eq!(app.usage.diagnostics.errors(), 6);
+        for english in [true, false] {
+            assert!(!app.journal.copy_text(english).contains("secret"));
+        }
+
+        app.state = State::Starting;
+        let (commands, _rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        app.worker = Some(Controller { commands, events });
+        tx.send(Event::Applied(Snapshot::default())).unwrap();
+        tx.send(Event::Stopped(s)).unwrap();
+        app.poll_routing();
+        let text = app.journal.copy_text(true);
+        assert!(text.contains("Routing worker disconnected"));
+        assert!(text.contains("UDP errors · +4"));
+        assert!(text.ends_with("Routing disabled"));
+        assert_eq!((app.usage.active_tcp, app.usage.active_udp), (0, 0));
     }
 }

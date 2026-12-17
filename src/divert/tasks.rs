@@ -1,10 +1,39 @@
 //! Independent TCP and UDP executors. The packet listener never waits for a slot.
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
+
+// A task slot includes negotiation and may still await collection after exit.
+// Count only the interval in which the proxy session can carry traffic.
+#[derive(Default)]
+pub(super) struct Active(AtomicU64);
+
+impl Active {
+    pub fn count(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+
+    pub fn enter(&self) -> impl Drop + '_ {
+        struct Session<'a>(&'a AtomicU64);
+        impl Drop for Session<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        self.0.fetch_add(1, Relaxed);
+        Session(&self.0)
+    }
+}
 
 pub(super) struct Sessions {
     runtime: Runtime,
@@ -102,6 +131,22 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_count_drops_when_an_unfinished_future_is_cancelled() {
+        let active = Active::default();
+        let first = active.enter();
+        let second = active.enter();
+        let session = async move {
+            let _guard = second;
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(active.count(), 2);
+        drop(session);
+        assert_eq!(active.count(), 1);
+        drop(first);
+        assert_eq!(active.count(), 0);
+    }
 
     #[test]
     fn zero_length_datagrams_still_consume_queue_slots() {

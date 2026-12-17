@@ -132,7 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             assert!(matches!(response()?, Event::Applied(s) if s.apps.len()==1));
             assert!(
-                matches!(next()?, Event::Sample(s) if s.apps.len()==1 && s.apps[0].path==paths[0])
+                matches!(next()?, Event::Sample(s) if s.apps.len()==1 && s.apps[0].path==paths[0]
+                    && s.active_tcp == 0 && s.active_udp == 0)
             );
             fixture.join().unwrap()?;
             if test == "--with-service" {
@@ -170,7 +171,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(s.apps[0].path, paths[1]);
             assert_eq!(s.apps[1].path, paths[0]);
             session.commands.send(Command::Stop)?;
-            assert!(matches!(response()?, Event::Stopped(s) if s.errors==0 && s.apps.len()==2));
+            assert!(
+                matches!(response()?, Event::Stopped(s) if s.diagnostics.errors()==0 && s.apps.len()==2 && s.active_tcp==0 && s.active_udp==0)
+            );
             println!(
                 "PASS GUI IPC: DPAPI / SOCKS5 authentication / Start / Poll / empty filters rejected / filtered Update / Stop"
             );

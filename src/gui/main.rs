@@ -2,6 +2,7 @@
 mod check;
 mod config;
 mod desktop;
+mod journal;
 mod lang;
 mod session;
 mod system;
@@ -13,6 +14,7 @@ use easyproxy::divert::route::{matches_exe, normalize_selector, overlap};
 use easyproxy::ipc::{self, Command, Controller};
 use easyproxy::tunnel::Mode;
 use eframe::egui;
+use journal::{Event as LogEvent, Journal};
 use session::ProxyWait;
 use std::{
     cell::RefCell,
@@ -60,6 +62,7 @@ enum Dialog {
     Details(usize),
     Filters(usize),
     Info,
+    Help,
     ConfirmHttp,
     Settings,
     Auth,
@@ -80,6 +83,7 @@ struct Window {
     worker: Option<Controller>,
     waiting: Option<ProxyWait>,
     usage: Usage,
+    journal: Journal,
     processes: Vec<PathBuf>,
     scan: Option<Receiver<std::io::Result<Vec<PathBuf>>>>,
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -148,6 +152,7 @@ impl Window {
             worker: None,
             waiting: None,
             usage: Usage::default(),
+            journal: Journal::default(),
             processes: vec![],
             scan: None,
             icons: HashMap::new(),
@@ -163,14 +168,25 @@ impl Window {
             save_at: None,
         };
         use ipc::service::{self, State as Service};
+        window.journal.record(LogEvent::Opened);
         match window.service {
-            Ok(Service::UpdateRequired) => window.fail(service::UPDATE_REQUIRED),
-            Ok(Service::Newer) => window.fail(service::NEWER_SERVICE),
-            Ok(Service::Missing) if startup => window.fail(service::REQUIRED),
+            Ok(Service::UpdateRequired) => {
+                window.report_failure(LogEvent::ServiceUpdateRequired, service::UPDATE_REQUIRED)
+            }
+            Ok(Service::Newer) => {
+                window.report_failure(LogEvent::AppUpdateRequired, service::NEWER_SERVICE)
+            }
+            Ok(Service::Missing) if startup => {
+                window.report_failure(LogEvent::ServiceRequired, service::REQUIRED)
+            }
             _ if startup => window.start(true),
             _ => {}
         }
         window
+    }
+    fn report_failure(&mut self, event: LogEvent, msg: impl ToString) {
+        self.journal.record(event);
+        self.fail(msg);
     }
     fn fail(&mut self, msg: impl ToString) {
         self.notice = Some((
@@ -281,6 +297,7 @@ impl Window {
             let tr = lang::translator(self.config.prefs.english);
             let text = match result {
                 Ok(()) => {
+                    self.journal.record(LogEvent::ServiceChanged(action));
                     if action == Action::Update && matches!(self.service, Ok(Service::Running(_))) {
                         self.notice = Some((
                             tr("Служба Windows обновлена", "Windows service updated").to_owned(),
@@ -290,9 +307,11 @@ impl Window {
                     return;
                 }
                 Err(e) if e.raw_os_error() == Some(1223) => {
+                    self.journal.record(LogEvent::ServiceCancelled);
                     tr("Действие отменено", "Action cancelled").to_string()
                 }
                 Err(e) => {
+                    self.journal.record(LogEvent::ServiceFailed);
                     let summary = match (action, &self.service) {
                         (Action::Update, Ok(Service::UpdateRequired)) => tr(
                             "Не удалось обновить службу. Сохранена прежняя версия.",
@@ -345,9 +364,10 @@ impl Window {
             self.checking = None;
             match result {
                 Ok(note) => {
+                    self.journal.record(LogEvent::CheckPassed);
                     self.notice = Some((lang::message(&note, self.config.prefs.english), false))
                 }
-                Err(e) => self.fail(e),
+                Err(e) => self.report_failure(LogEvent::CheckFailed, e),
             }
         }
     }
@@ -521,6 +541,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_check_and_service_events_exclude_private_details() {
+        let mut window = Window::new(Config::default(), false);
+        window.journal.clear();
+        for result in [
+            Ok("private.example.org".into()),
+            Err("private login".into()),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            window.checking = Some(rx);
+            tx.send(result).unwrap();
+            window.poll_check();
+        }
+        for result in [Ok(()), Err(std::io::Error::other("private file path"))] {
+            let (tx, rx) = mpsc::channel();
+            window.service_job = Some(ServiceJob {
+                action: ipc::service::Action::Update,
+                result: rx,
+            });
+            tx.send(result).unwrap();
+            window.poll_service();
+        }
+        let log = window.journal.copy_text(true);
+        assert!(log.contains("Proxy check passed"));
+        assert!(log.contains("Proxy check failed"));
+        assert!(log.contains("Windows service updated"));
+        assert!(log.contains("Windows service setup failed"));
+        assert!(!log.contains("private"));
+    }
+
     #[test]
     fn disconnected_tasks_release_controls_and_stale_processes() {
         let mut window = Window::new(Config::default(), false);

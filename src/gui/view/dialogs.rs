@@ -107,7 +107,7 @@ impl Window {
                     Dialog::Add => tr("Добавить приложение", "Add application"),
                     Dialog::Details(_) => tr("Приложение", "Application"),
                     Dialog::Filters(_) => tr("Фильтры адресов", "Address filters"),
-                    Dialog::Info => tr("О сеансе", "Session details"),
+                    Dialog::Info | Dialog::Help => tr("О сеансе", "Session details"),
                     Dialog::ConfirmHttp => tr("Только TCP", "TCP only"),
                     Dialog::Settings => tr("Настройки", "Settings"),
                     Dialog::Auth => tr("Вход на прокси", "Proxy login"),
@@ -141,7 +141,8 @@ impl Window {
             Dialog::ConfirmHttp => self.confirm_http(ui),
             Dialog::Add => self.choose_application(ui, p),
             Dialog::Details(i) => self.application_details(ui, p, i),
-            Dialog::Info => self.routing_info(ui, p),
+            Dialog::Info => self.routing_info(ui, p, false),
+            Dialog::Help => self.routing_info(ui, p, true),
         }
     }
 
@@ -335,48 +336,6 @@ impl Window {
         );
     }
 
-    fn routing_info(&mut self, ui: &mut Ui, p: Colors) {
-        let tr = translator(self.config.prefs.english);
-        if let Some((note, error)) = &self.notice {
-            ui.colored_label(if *error { RED } else { p.teal }, note);
-            ui.separator();
-        }
-        ui.label(tr("Зелёный индикатор означает, что приложение запущено. Синий переключатель включает правило для этого файла.","A green light means the app is running. The blue switch enables its rule."));
-        ui.label(tr("Фильтры адресов доступны в меню «…» приложения. Изменения действуют на новые TCP-соединения и следующие UDP-пакеты. Открытые TCP-соединения сохраняют маршрут.","Open an app’s … menu to set address filters. Changes apply to new TCP connections and subsequent UDP packets. Existing TCP connections keep their route."));
-        if self.usage.unknown > 0 {
-            ui.colored_label(
-                p.warn,
-                tr(
-                    "Пакеты с неизвестным владельцем идут напрямую.",
-                    "Packets with unknown owners go direct.",
-                ),
-            );
-        }
-        if self.config.mode == Mode::Http {
-            ui.colored_label(
-                p.warn,
-                tr(
-                    "HTTP CONNECT блокирует UDP только для адресов, направленных через прокси.",
-                    "HTTP CONNECT blocks UDP only for destinations routed through the proxy.",
-                ),
-            );
-        }
-        ui.label(tr("Счётчики учитывают данные через прокси без служебных заголовков. Новый запуск обнуляет счётчики.","Counters measure proxied data without tunnel headers. Starting a new session resets them."));
-        ui.separator();
-        let s = &self.usage;
-        ui.label(format!(
-            "{}   {}\n{}   {}\n{}   {}",
-            tr("Ошибки перенаправления", "Routing errors"),
-            s.errors,
-            tr("UDP заблокировано", "Blocked UDP packets"),
-            s.blocked,
-            tr("Владелец не определён", "Unknown owner"),
-            s.unknown
-        ));
-    }
-}
-
-impl Window {
     fn name_dialog(&mut self, ui: &mut Ui, p: Colors) {
         let tr = translator(self.config.prefs.english);
         ui.label(tr(

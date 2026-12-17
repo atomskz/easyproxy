@@ -11,6 +11,7 @@ use std::{
 };
 
 mod apps;
+mod details;
 mod dialogs;
 mod filters;
 mod proxy;
@@ -450,7 +451,7 @@ impl Window {
         let y = h - 22.;
         let (msg, color) = if let Some((note, error)) = &self.notice {
             (note.as_str(), if *error { RED } else { p.teal })
-        } else if self.state == State::Running && self.usage.unknown > 0 {
+        } else if self.state == State::Running && self.usage.diagnostics.unknown > 0 {
             (
                 tr(
                     "Часть соединений могла пройти напрямую",
@@ -458,7 +459,7 @@ impl Window {
                 ),
                 p.warn,
             )
-        } else if self.usage.errors > 0 {
+        } else if self.usage.diagnostics.errors() > 0 {
             (
                 tr("Возникли ошибки перенаправления", "Routing errors detected"),
                 p.warn,

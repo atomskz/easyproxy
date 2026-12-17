@@ -20,6 +20,13 @@ use windows_sys::Win32::{
     },
 };
 
+pub fn local_time() -> String {
+    let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: GetLocalTime writes to a valid SYSTEMTIME for this call.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time) };
+    format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+}
+
 pub fn processes() -> io::Result<Vec<PathBuf>> {
     let mut ids = Vec::new();
     // SAFETY: ToolHelp writes one initialized PROCESSENTRY32W at a time.

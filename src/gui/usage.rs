@@ -1,5 +1,5 @@
 //! Per-application traffic samples and the last 60 throughput readings.
-use easyproxy::divert::route::{Snapshot, same_exe};
+use easyproxy::divert::route::{Diagnostics, Snapshot, same_exe};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -15,9 +15,9 @@ struct Reading {
 #[derive(Default)]
 pub(super) struct Usage {
     readings: HashMap<PathBuf, Reading>,
-    pub(super) errors: u64,
-    pub(super) blocked: u64,
-    pub(super) unknown: u64,
+    pub(super) diagnostics: Diagnostics,
+    pub(super) active_tcp: u64,
+    pub(super) active_udp: u64,
     pub(super) total: [u64; 2],
     pub(super) speed: [f64; 2],
     pub(super) recent: VecDeque<[f64; 2]>,
@@ -28,9 +28,9 @@ impl Usage {
         let dt = self
             .last
             .map_or(0.5, |then| now.duration_since(then).as_secs_f64().max(0.01));
-        self.unknown = s.unknown;
-        self.blocked = s.blocked;
-        self.errors = s.errors;
+        self.diagnostics = s.diagnostics;
+        self.active_tcp = s.active_tcp;
+        self.active_udp = s.active_udp;
         self.total = s.archived;
         self.speed = [0.; 2];
         let mut current = HashMap::with_capacity(s.apps.len());
@@ -71,6 +71,8 @@ impl Usage {
         (reading.rate, reading.total)
     }
     pub(super) fn idle(&mut self) {
+        self.active_tcp = 0;
+        self.active_udp = 0;
         self.speed = [0.; 2];
         for reading in self.readings.values_mut() {
             reading.rate = [0.; 2];

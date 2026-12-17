@@ -7,7 +7,7 @@ use super::{
 use super::{
     identity::{self, Binding, Owners},
     packet_io::{Listener, SNIFF, open},
-    tasks::{Queue, Receiver, Sessions},
+    tasks::{Active, Queue, Receiver, Sessions},
 };
 use crate::tunnel::Mode;
 use crate::{flow::Flow, socks::Association, udp_packet};
@@ -28,6 +28,7 @@ const IDLE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct Counters {
+    pub(super) active: Active,
     pub(crate) direct: AtomicU64,
     pub(crate) blocked: AtomicU64,
     pub(crate) proxy: AtomicU64,
@@ -270,6 +271,10 @@ impl DatagramRelay {
             return Ok(());
         };
         let (control, socket) = assoc.into_async()?;
+        if !self.valid() {
+            return Ok(());
+        }
+        let _active = self.ctx.stats.active.enter();
         let grant = self.binding.grant.as_ref().expect("selected UDP session");
         let mut frame = Vec::with_capacity(1500);
         frame.extend([0, 0, 0]);

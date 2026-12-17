@@ -153,7 +153,13 @@ impl Batch {
         Self { tcp, udp, rounds }
     }
 
-    fn exercise(self, exe: &std::path::Path, port: u16, log: &mut File) -> io::Result<bool> {
+    fn exercise(
+        self,
+        exe: &std::path::Path,
+        port: u16,
+        relay: &Relay,
+        log: &mut File,
+    ) -> io::Result<bool> {
         let Self { tcp, udp, rounds } = self;
         let mut child = Command::new(exe)
             .stdin(Stdio::piped())
@@ -168,6 +174,13 @@ impl Batch {
         let [tcp_ok, udp_ok] = numbers(&mut output)?;
         let open_ms = opening.elapsed().as_millis();
         thread::sleep(Duration::from_millis(250));
+        // The client has received one echo per established flow and keeps
+        // all of them open until we release it for the throughput rounds.
+        let counts = || -> io::Result<_> {
+            let s = relay.snapshot()?;
+            Ok((s.active_tcp, s.active_udp))
+        };
+        let opened = counts()?;
         let (threads, mb) = resources()?;
         let before = cpu_ms()?;
         thread::sleep(Duration::from_secs(1));
@@ -181,13 +194,20 @@ impl Batch {
         if !child.wait()?.success() {
             return Err(io::Error::other("load client failed"));
         }
-        thread::sleep(Duration::from_millis(250));
+        let closing = Instant::now();
+        let mut remaining = counts()?;
+        while remaining != (0, 0) && closing.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(25));
+            remaining = counts()?;
+        }
 
         writeln!(
             log,
-            "  tcp={tcp_ok}/{tcp} udp={udp_ok}/{udp} open_ms={open_ms} rounds={rounds} echoes={t}+{u} p95_us={pt}/{pu} elapsed_ms={elapsed} threads={threads} private_mib={mb:.1} idle_cpu_ms={idle:.1} active_cpu_ms={active:.1}"
+            "  tcp={tcp_ok}/{tcp} udp={udp_ok}/{udp} active={opened:?} remaining={remaining:?} open_ms={open_ms} rounds={rounds} echoes={t}+{u} p95_us={pt}/{pu} elapsed_ms={elapsed} threads={threads} private_mib={mb:.1} idle_cpu_ms={idle:.1} active_cpu_ms={active:.1}"
         )?;
-        Ok(tcp_ok == u64::from(tcp).min(super::tcp::MAX_ACTIVE as u64)
+        Ok(opened == (tcp_ok, udp_ok)
+            && remaining == (0, 0)
+            && tcp_ok == u64::from(tcp).min(super::tcp::MAX_ACTIVE as u64)
             && udp_ok == u64::from(udp).min(super::udp::MAX_SESSIONS as u64)
             && t == tcp_ok * u64::from(rounds)
             && u == udp_ok * u64::from(rounds))
@@ -253,14 +273,22 @@ fn run(log: &mut File) -> io::Result<()> {
         let mut udp_excess = 0;
         let mut bytes = 0;
         for batch in batches {
-            passed &= batch.exercise(&exe, port, log)?;
+            passed &= batch.exercise(&exe, port, &relay, log)?;
             let tcp = u64::from(batch.tcp).min(super::tcp::MAX_ACTIVE as u64);
             let udp = u64::from(batch.udp).min(super::udp::MAX_SESSIONS as u64);
             tcp_excess += u64::from(batch.tcp) - tcp;
             udp_excess += u64::from(batch.udp) - udp;
             bytes += (tcp + udp) * (1 + u64::from(batch.rounds)) * 1024;
             let snap = relay.snapshot()?;
-            if snap.apps[0].rx != bytes || snap.apps[0].tx != bytes || snap.unknown != 0 {
+            let d = snap.diagnostics;
+            if snap.apps[0].rx != bytes
+                || snap.apps[0].tx != bytes
+                || d.unknown != 0
+                || d.tcp_limited < tcp_excess
+                || d.udp_limited != udp_excess
+                || d.tcp_errors != d.tcp_limited
+                || d.udp_errors != d.udp_limited
+            {
                 writeln!(
                     log,
                     "  unexpected meter: {snap:?}, expected {bytes} per direction"

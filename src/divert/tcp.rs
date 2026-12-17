@@ -2,7 +2,7 @@
 //! segments to the network. Process ownership excludes the relay's own sockets.
 mod stack;
 use super::route::{self, Rules};
-use super::tasks::{Queue, QueueError, Receiver, Sessions};
+use super::tasks::{Active, Queue, QueueError, Receiver, Sessions};
 use super::{
     Address, Api, Handle, identity,
     packet_io::{Listener, SNIFF, open},
@@ -58,6 +58,7 @@ pub(crate) fn parse(raw: &[u8]) -> Option<(Flow, TcpPacket<&[u8]>)> {
 
 #[derive(Default)]
 pub struct Stats {
+    pub(super) active: Active,
     pub direct: AtomicU64,
     pub selected: AtomicU64,
     pub tunnels: AtomicU64,
@@ -200,6 +201,7 @@ impl Context {
             }
         };
         let mut stack = stack::Stack::new(flow, first);
+        let _active = self.stats.active.enter();
         self.stats.tunnels.fetch_add(1, Relaxed);
         if let Err(e) = stack
             .relay(socket, prefix, rx, &self.stop, &grant, &mut deliver)

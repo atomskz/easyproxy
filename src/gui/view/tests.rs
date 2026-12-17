@@ -114,6 +114,7 @@ fn all_modals_close_from_the_top_right_and_fade_with_the_backdrop() {
         Dialog::Details(0),
         Dialog::Filters(0),
         Dialog::Info,
+        Dialog::Help,
         Dialog::ConfirmHttp,
         Dialog::Auth,
     ] {
@@ -425,5 +426,96 @@ fn dismissing_the_filter_editor_discards_changes() {
         assert!(!matches!(app.dialog, Some(Dialog::Filters(_))));
         assert!(rx.try_recv().is_err());
         assert!(app.config.apps[0].filter.is_default());
+    }
+}
+
+#[test]
+fn details_copy_all_events_and_clear_only_the_log() {
+    use crate::LogEvent;
+    for (english, size) in [(true, crate::MAX), (false, crate::MIN), (true, crate::MIN)] {
+        let tr = translator(english);
+        let ctx = Context::default();
+        fonts(&ctx);
+        let mut app = Window::new(Config::default(), false);
+        app.config.prefs.english = english;
+        app.dialog = Some(Dialog::Info);
+        app.usage.active_tcp = 256;
+        app.usage.active_udp = 193;
+        app.usage.total = [777, 888];
+        app.usage.diagnostics.tcp_errors = 7;
+        app.notice = Some(("private.example.org ".repeat(24), true));
+        app.journal.clear();
+        for _ in 0..50 {
+            app.journal.record(LogEvent::CheckPassed);
+        }
+        app.journal.record(LogEvent::Started);
+        let render = |app: &mut Window, time, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.popup(ctx, Colors::new(!english)))
+        };
+        for time in [0., 0.3, 0.6] {
+            render(&mut app, time, vec![]);
+        }
+        let output = render(&mut app, 1., vec![]);
+        let rect = ctx.memory(|m| m.area_rect(Id::new("popup")).unwrap());
+        assert!(ctx.screen_rect().contains_rect(rect), "{size:?} {rect:?}");
+        assert!(rect.width() <= 449., "{rect:?}");
+        let tcp = text_rect(&output, "256");
+        let udp = text_rect(&output, "193");
+        assert!(tcp.right() < udp.left());
+        assert!((tcp.top() - udp.top()).abs() < 1.);
+        assert!(
+            text_rect(
+                &output,
+                tr("Активные TCP-соединения", "Active TCP connections")
+            )
+            .height()
+                < 22.
+        );
+        let last = text_rect(&output, tr("Перенаправление включено", "Routing enabled"));
+        assert!(rect.shrink(16.).contains_rect(last), "{last:?} {rect:?}");
+        let copy = text_center(&output, tr("Копировать", "Copy"));
+        let clear = text_center(&output, tr("Очистить", "Clear"));
+        let help = text_rect(&output, tr("Справка", "Help"));
+        assert!(help.right() < copy.x && copy.x < clear.x);
+        let expected = app.journal.copy_text(english);
+        assert_eq!(expected.lines().count(), 51);
+        assert!(!expected.contains("private.example.org"));
+        let copied = render(&mut app, 1.1, click(copy));
+        assert!(
+            copied
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| { matches!(cmd, OutputCommand::CopyText(text) if text == &expected) })
+        );
+        let feedback = render(&mut app, 1.2, vec![]);
+        text_rect(&feedback, tr("Скопировано", "Copied"));
+        render(&mut app, 1.3, click(clear));
+        let empty = render(&mut app, 1.4, vec![]);
+        text_rect(&empty, tr("Журнал пуст", "No events yet"));
+        assert!(app.journal.entries().is_empty());
+        assert_eq!(app.usage.total, [777, 888]);
+        assert_eq!(app.usage.diagnostics.errors(), 7);
+        assert_eq!((app.usage.active_tcp, app.usage.active_udp), (256, 193));
+        let disabled = render(&mut app, 1.5, click(copy));
+        assert!(
+            !disabled
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OutputCommand::CopyText(_)))
+        );
+        render(&mut app, 1.6, click(help.center()));
+        assert!(matches!(app.dialog, Some(Dialog::Help)));
+        let help_view = render(&mut app, 1.7, vec![]);
+        let log = text_center(&help_view, tr("Журнал событий", "Event log"));
+        render(&mut app, 1.8, click(log));
+        assert!(matches!(app.dialog, Some(Dialog::Info)));
     }
 }

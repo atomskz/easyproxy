@@ -53,14 +53,29 @@ pub struct Traffic {
     pub rx: u64,
     pub tx: u64,
 }
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Diagnostics {
+    pub unknown: u64,
+    pub blocked: u64,
+    pub tcp_errors: u64,
+    pub udp_errors: u64,
+    /// Capacity rejections are also included in the corresponding error totals.
+    pub tcp_limited: u64,
+    pub udp_limited: u64,
+}
+impl Diagnostics {
+    pub fn errors(&self) -> u64 {
+        self.tcp_errors + self.udp_errors
+    }
+}
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub apps: Vec<Traffic>,
     /// [received, sent] for applications outside the recent history.
     pub archived: [u64; 2],
-    pub unknown: u64,
-    pub blocked: u64,
-    pub errors: u64,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub diagnostics: Diagnostics,
 }
 pub struct Rules {
     #[cfg(test)]
@@ -259,9 +274,16 @@ impl Relay {
         let (tu, te) = tcp.health();
         let (uu, ue, blocked) = udp.health();
         Snapshot {
-            unknown: tu + uu,
-            errors: te + ue,
-            blocked,
+            active_tcp: tcp.active.count(),
+            active_udp: udp.active.count(),
+            diagnostics: Diagnostics {
+                unknown: tu + uu,
+                blocked,
+                tcp_errors: te,
+                udp_errors: ue,
+                tcp_limited: tcp.limited.load(Ordering::Relaxed),
+                udp_limited: udp.limited.load(Ordering::Relaxed),
+            },
             ..rules.traffic()
         }
     }

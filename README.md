@@ -114,8 +114,12 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 ## Daily use
 
 - **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. The session total includes removed and disabled apps. The app keeps individual counters for up to 128 recently disabled or removed apps within a 64 KiB path budget. Starting a new session resets all counters.
+- **Open Details** to see how many proxied TCP connections and UDP sessions are active across all selected apps. Counts start after the proxy accepts a connection or session. Pending handshakes and direct traffic are excluded. HTTP CONNECT always shows zero active UDP sessions.
+- **Use Details → Event log** to review proxy checks, routing starts and stops, rule changes, service actions and network problems. **Copy** puts the entire log on the clipboard in the current interface language. **Clear** removes the entries and leaves routing and traffic counters unchanged.
 - **Close the window** to keep easyproxy running in the system tray. Click the icon to reopen it. Right-click to start or stop routing, or choose **Exit** to quit.
 - **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
+
+The log keeps the latest 200 entries in memory until you exit easyproxy. Each entry shows local time. Repeated problems of the same kind are grouped over ten seconds. Capacity rejections also count toward routing errors. The log omits addresses, executable paths, proxy credentials and packet contents.
 
 ## Start with Windows
 
@@ -174,7 +178,7 @@ cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --locked
 ```
 
-For the optional Windows load test, run `.\scripts\load-test.ps1` from PowerShell and approve the administrator prompt. The script builds a separate client and a loopback echo proxy. WinDivert intercepts the client's synthetic traffic to a test address. A second filter counts and drops packets that bypass the relay. The test checks SOCKS5 and HTTP CONNECT, validates replies and byte counts, then verifies that slots can be reused after overload. It prints the report path under `target\release\deps`.
+For the optional Windows load test, run `.\scripts\load-test.ps1` from PowerShell and approve the administrator prompt. The script builds a separate client and a loopback echo proxy. WinDivert intercepts the client's synthetic traffic to a test address. A second filter counts and drops packets that bypass the relay. The test checks SOCKS5 and HTTP CONNECT, validates replies and byte counts, then verifies that slots can be reused after overload. It compares active counts with the client's open connections and sessions and checks that both return to zero when the client exits. It prints the report path under `target\release\deps`.
 
 The report includes round-trip latency at the 95th percentile in microseconds (TCP/UDP), elapsed time, thread count, private memory and CPU time. Process measurements include the test proxy and relay, and exclude the separate client. These local measurements do not predict latency through an internet proxy.
 

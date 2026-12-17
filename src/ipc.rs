@@ -334,6 +334,31 @@ mod tests {
     use std::{io::Cursor, path::PathBuf};
 
     #[test]
+    fn samples_preserve_active_and_cumulative_counts() -> io::Result<()> {
+        let mut snapshot = Snapshot {
+            active_tcp: 128,
+            active_udp: 256,
+            ..Default::default()
+        };
+        snapshot.diagnostics.tcp_errors = 3;
+        snapshot.diagnostics.udp_errors = 11;
+        snapshot.diagnostics.udp_limited = 9;
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &serde_json::to_vec(&Event::Sample(snapshot))?,
+            MAX_REPLY,
+        )?;
+        let Event::Sample(sample) = receive(&mut wire.as_slice(), MAX_REPLY)? else {
+            panic!("unexpected reply")
+        };
+        assert_eq!((sample.active_tcp, sample.active_udp), (128, 256));
+        assert_eq!(sample.diagnostics.errors(), 14);
+        assert_eq!(sample.diagnostics.udp_limited, 9);
+        Ok(())
+    }
+
+    #[test]
     fn start_and_update_preserve_filters() -> io::Result<()> {
         let server = Mode::Socks5.default_server();
         let mut rule = AppRule::from(PathBuf::from("a.exe"));
