@@ -1,27 +1,37 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] - 2026-12-17
+
+Choose which destinations each app sends through the proxy, monitor active connections and review recent events. This release raises both routing limits from 64 to 256 and adds an in-place Windows service update.
+
+### Upgrade from 0.1.2
+
+- Stop routing, choose **Exit** from the tray menu and extract the entire ZIP. Open `bin\easyproxy-gui.exe` from the new folder. Settings and saved logins from 0.1.2 carry over. Existing rules start with no address exclusions.
+- If you use the optional Windows service, open **Settings → Windows service → Update** and approve one administrator prompt. Wait for **Running** before starting routing. The desktop app and service now use IPC version 4.
 
 ### Added
 
 - View active TCP connections and UDP sessions across all selected apps in **Details**.
 - Review, copy and clear the latest 200 events in **Details → Event log**. The in-memory log groups repeated network problems and omits addresses, paths, credentials and packet contents.
-- Run `scripts/load-test.ps1` for a local Windows load test covering SOCKS5, HTTP CONNECT, simultaneous TCP and UDP traffic, capacity limits and recovery after overload.
 - Update an older Windows service from **Settings** with a single administrator prompt. The update preserves the service owner and startup type and rolls back if the new service fails to start.
 - Set destination filters for individual apps by executable path or process name. **Exceptions** sends listed addresses directly. **Only listed** sends only matching addresses to the proxy.
 - Enter individual IPv4 or IPv6 addresses and CIDR subnets. **Bypass private networks** takes priority over both modes and is off by default.
 - Open **Address filters** from the app's **…** menu or click the blue funnel next to a filtered app. The English and Russian interfaces explain both modes and validate entries.
-- Test live TCP and UDP filter changes with two clients using `route-test --filters`.
+- Click the version number next to the easyproxy title to open the GitHub repository.
+- Run `easyproxy.exe --help` or `-h` to see the available CLI commands.
+- Added the MIT license and repository metadata.
 
 ### Changed
 
-- The desktop app and Windows service use IPC version 4 to exchange live session counts and protocol-specific errors. Update an existing service in **Settings** before starting routing.
 - Raise the independent limits from 64 to 256 concurrent proxied TCP connections and 256 SOCKS5 UDP sessions. The CLI reports capacity rejections for each protocol.
 - Share asynchronous workers across active connections. Bound proxy handshakes and packet queues, reuse UDP buffers and wake TCP relays on socket activity or protocol timers.
+- Reuse a recent TCP ownership lookup for connection requests already captured when the lookup began. Later requests trigger a fresh lookup.
 - Filter changes apply to new TCP connections and subsequent UDP packets without restarting routing. Established TCP connections keep their route, and traffic counters retain their totals. Direct destinations bypass the HTTP mode UDP block.
 - Disabling an app preserves its filters. The session total includes traffic from removed apps while individual counters for inactive apps use a bounded history.
 - The desktop app and service share one IPC implementation. The desktop app checks the service version and protocol before connecting and tells you which component needs updating.
+- Separate desktop session management from rendering. Share WinDivert capture and binary verification code across routing, diagnostics and service setup.
 - The application list renders visible rows only. Process names and paths are deduplicated without regard to case.
+- Updated the setup guide and added light and dark screenshots for address filters.
 
 ### Fixed
 
@@ -35,6 +45,12 @@
 
 - Removed the path-only service protocol and automatic imports from `apps.txt`. The CLI still accepts explicit `--apps` files.
 - Removed migration of profiles that used an IPv6 toggle instead of a proxy address. Rename an incompatible `settings.json` before creating a new profile.
+
+### Tests
+
+- Test live TCP and UDP filter changes with two clients using `route-test --filters`.
+- Run `scripts/load-test.ps1` to verify SOCKS5 and HTTP CONNECT with a local echo proxy. The test checks simultaneous TCP and UDP traffic, active counts, byte totals, capacity limits and recovery after overload.
+- Added coverage for service version checks, startup paths, rejected rule updates, traffic history, event log privacy and the English and Russian interfaces.
 
 ## [0.1.2] - 2026-12-17
 
@@ -101,6 +117,7 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.2.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.0
 [0.1.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.2
 [0.1.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.1
 [0.1.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.0

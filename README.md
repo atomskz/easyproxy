@@ -78,7 +78,7 @@ To change the executable or matching method, open the app's **…** menu, select
 > [!IMPORTANT]
 > Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
 
-The development build allows up to **256 simultaneous proxied TCP connections** and **256 SOCKS5 UDP sessions** across all selected apps. Each UDP session represents one local and remote address and port pair. Each uses a separate SOCKS5 association. Your proxy may have lower limits.
+easyproxy supports up to **256 simultaneous proxied TCP connections** and **256 SOCKS5 UDP sessions** across all selected apps. Each UDP session represents one local and remote address and port pair. Each uses a separate SOCKS5 association. Your proxy may have lower limits.
 
 The two limits are independent. At capacity, easyproxy refuses additional matching TCP connections or drops packets for new matching UDP sessions. It keeps existing sessions running and does not send overflow traffic directly. Direct connections do not consume these slots. The CLI reports capacity rejections as `limited` in each protocol summary. Windows can retry a refused TCP connection several times.
 
@@ -109,7 +109,7 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - Changing a filter affects new TCP connections and subsequent UDP packets. Established TCP connections keep their original route. Only proxied traffic counts toward the app's totals. Turning off an app's rule preserves its filters.
 
 > [!NOTE]
-> Address filters are available in the development build. If you already use the optional Windows service, [update it from Settings](#updates-and-settings) before routing.
+> If you use the optional Windows service from an earlier release, [update it from Settings](#updates-and-settings) before routing.
 
 ## Daily use
 
