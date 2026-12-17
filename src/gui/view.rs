@@ -1,6 +1,7 @@
 use super::lang::{message, translator};
 use super::{Dialog, State, Window, system};
 use easyproxy::divert::route::{is_name, matches_exe};
+use easyproxy::filter::{AddressFilter, FilterMode};
 use easyproxy::proxy::Endpoint;
 use easyproxy::tunnel::Mode;
 use eframe::egui::{self, *};
@@ -12,6 +13,10 @@ use std::{
 #[cfg(test)]
 #[path = "popup_tests.rs"]
 mod popup_tests;
+
+#[path = "filters.rs"]
+mod filters;
+pub(super) use filters::FilterDraft;
 
 const BLUE: Color32 = Color32::from_rgb(44, 100, 232);
 const GREEN: Color32 = Color32::from_rgb(21, 182, 124);
@@ -114,14 +119,16 @@ fn middle(ui: &Ui, r: Rect, t: &str, c: Color32, size: f32) {
     ui.painter()
         .text(r.center(), Align2::CENTER_CENTER, t, strong(size), c);
 }
-fn clipped(ui: &Ui, r: Rect, t: &str, c: Color32, size: f32) {
+fn clipped(ui: &Ui, r: Rect, t: &str, c: Color32, size: f32) -> f32 {
     let mut job = egui::text::LayoutJob::simple_singleline(t.into(), strong(size), c);
     job.wrap.max_width = r.width();
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
+    let width = galley.size().x;
     ui.painter()
         .galley(r.left_center() - vec2(0., galley.size().y * 0.5), galley, c);
+    width
 }
 fn card(ui: &Ui, r: Rect, p: Colors) {
     ui.painter()
@@ -613,6 +620,7 @@ impl Window {
             return;
         }
         let mut toggle = None;
+        let mut filter_click = None;
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(box_r)
@@ -640,11 +648,18 @@ impl Window {
                             let more = rect(right - 24., y - 17., 26., 34.);
                             let switch = rect(right - 78., y - 11., 40., 22.);
                             let label = rect(r.left(), y - 29., switch.left() - r.left() - 6., 58.);
-                            let details = hit(ui, ("details", i), label, enabled)
-                                .on_hover_text(path.display().to_string());
+                            let details =
+                                hit(ui, ("details", i), label, enabled).on_hover_text(format!(
+                                    "{}\n{}",
+                                    path.display(),
+                                    tr(
+                                        "Открыть сведения и фильтры адресов",
+                                        "Open application details and address filters"
+                                    )
+                                ));
                             let menu = hit(ui, ("more", i), more, enabled).on_hover_text(tr(
-                                "Путь, трафик и удаление",
-                                "Path, usage and removal",
+                                "Фильтры адресов, путь, трафик и удаление",
+                                "Address filters, path, traffic and removal",
                             ));
                             if details.hovered() || menu.hovered() {
                                 ui.painter().rect_filled(r.shrink(2.), 9, p.bg);
@@ -680,13 +695,32 @@ impl Window {
                             }
                             let tx = icon.right() + 12.;
                             let stats = switch.left() - 183.;
-                            clipped(
+                            let filtered = !item.filter.is_default();
+                            let name_width = clipped(
                                 ui,
-                                rect(tx, y - 23., stats - tx - 8., 20.),
+                                rect(
+                                    tx,
+                                    y - 23.,
+                                    stats - tx - if filtered { 44. } else { 8. },
+                                    20.,
+                                ),
                                 &system::name(path),
                                 p.text,
                                 15.,
                             );
+                            if filtered {
+                                let badge = rect(tx + name_width + 7., y - 24., 22., 22.);
+                                let response = hit(ui, ("filter", i), badge, enabled)
+                                    .on_hover_text(format!(
+                                        "{}\n{}",
+                                        tr("Фильтры адресов", "Address filters"),
+                                        filters::summary(&item.filter, tr)
+                                    ));
+                                filters::funnel(ui, badge, p, response.hovered());
+                                if enabled && response.clicked() {
+                                    filter_click = Some(i);
+                                }
+                            }
                             let (status, c) = if active {
                                 (tr("Запущен", "Running"), GREEN)
                             } else if !by_name && !path.is_file() {
@@ -778,6 +812,9 @@ impl Window {
                     });
             },
         );
+        if let Some(i) = filter_click {
+            self.open_filters(i);
+        }
         if let Some(i) = toggle {
             let mut next = self.config.clone();
             next.apps[i].enabled = !next.apps[i].enabled;
@@ -873,8 +910,8 @@ impl Window {
         } else if self.config.mode == Mode::Http {
             (
                 tr(
-                    "HTTP CONNECT · UDP выбранных приложений блокируется",
-                    "HTTP CONNECT · UDP is blocked for selected apps",
+                    "HTTP CONNECT · UDP через прокси блокируется",
+                    "HTTP CONNECT · UDP routed to the proxy is blocked",
                 ),
                 p.warn,
             )
@@ -1013,6 +1050,7 @@ impl Window {
                 ui.heading(match dialog {
                     Dialog::Add => tr("Добавить приложение", "Add application"),
                     Dialog::Details(_) => tr("Приложение", "Application"),
+                    Dialog::Filters(_) => tr("Фильтры адресов", "Address filters"),
                     Dialog::Info => tr("О сеансе", "Session details"),
                     Dialog::ConfirmHttp => tr("Только TCP", "TCP only"),
                     Dialog::Settings => tr("Настройки", "Settings"),
@@ -1042,9 +1080,10 @@ impl Window {
                     .show(ui, |ui| self.settings(ui, p));
             }
             Dialog::ByName => self.name_dialog(ui, p),
+            Dialog::Filters(i) => self.filter_dialog(ui, p, i),
             Dialog::Auth => self.auth_dialog(ui, p),
             Dialog::ConfirmHttp => {
-                ui.label(tr("HTTP CONNECT заблокирует UDP выбранных приложений. Голос в Discord и QUIC могут перестать работать.","HTTP CONNECT will block UDP for selected apps. Discord voice and QUIC may stop working."));
+                ui.label(tr("HTTP CONNECT блокирует UDP для адресов, направленных через прокси. Исключения идут напрямую. Голос в Discord и QUIC могут перестать работать.","HTTP CONNECT blocks UDP for destinations routed through the proxy. Excluded addresses still connect directly. Discord voice and QUIC may stop working."));
                 ui.label(tr(
                     "Для передачи UDP выберите SOCKS5.",
                     "Use SOCKS5 for UDP.",
@@ -1208,6 +1247,10 @@ impl Window {
                     );
                 }
                 ui.separator();
+                if filters::settings_button(ui, &self.config.apps[i].filter, p, tr) {
+                    self.open_filters(i);
+                }
+                ui.separator();
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 34.),
                     Layout::right_to_left(Align::Center),
@@ -1238,7 +1281,7 @@ impl Window {
                     ui.separator();
                 }
                 ui.label(tr("Зелёный индикатор означает, что приложение запущено. Синий переключатель включает правило для этого файла.","A green light means the app is running. The blue switch enables its rule."));
-                ui.label(tr("Правила действуют на новые TCP-соединения и исходящие UDP-пакеты. Уже открытые прямые TCP-соединения сохраняются.","Rules affect new TCP connections and outgoing UDP packets. Established direct TCP connections keep their route."));
+                ui.label(tr("Фильтры адресов доступны в меню «…» приложения. Изменения действуют на новые TCP-соединения и следующие UDP-пакеты. Открытые TCP-соединения сохраняют маршрут.","Open an app’s … menu to set address filters. Changes apply to new TCP connections and subsequent UDP packets. Existing TCP connections keep their route."));
                 if self.usage.snapshot.unknown > 0 {
                     ui.colored_label(
                         p.warn,
@@ -1249,7 +1292,7 @@ impl Window {
                     );
                 }
                 if self.config.mode == Mode::Http {
-                    ui.colored_label(p.warn,tr("HTTP CONNECT поддерживает только TCP. UDP выбранных приложений блокируется.","HTTP CONNECT supports only TCP. UDP for selected apps is blocked."));
+                    ui.colored_label(p.warn,tr("HTTP CONNECT блокирует UDP только для адресов, направленных через прокси.","HTTP CONNECT blocks UDP only for destinations routed through the proxy."));
                 }
                 ui.label(tr("Счётчики учитывают данные через прокси без служебных заголовков. Новый запуск обнуляет счётчики.","Counters measure proxied data without tunnel headers. Starting a new session resets them."));
                 ui.separator();
@@ -1358,8 +1401,8 @@ impl Window {
                 ui.colored_label(
                     p.warn,
                     tr(
-                        "HTTP заблокирует UDP выбранных приложений.",
-                        "HTTP will block UDP for selected apps.",
+                        "HTTP блокирует UDP для адресов, направленных через прокси.",
+                        "HTTP blocks UDP for destinations routed through the proxy.",
                     ),
                 );
             } else {

@@ -8,7 +8,7 @@ const USAGE: &str = "Usage: easyproxy gui\n       easyproxy udp|udp-shared|udp-r
        easyproxy owners-external
        easyproxy split-test [host:port]
        easyproxy tcp-test
-       easyproxy route-test
+       easyproxy route-test [--filters]
        easyproxy route <socks5|http> [--proxy host:port] [--seconds 60] [--apps file] [exe-path-or-name ...]
        easyproxy route-udp <full-exe-path> [seconds] [host:port]
        easyproxy route-tcp <full-exe-path> <socks5|http> [seconds] [host:port]";
@@ -18,10 +18,12 @@ fn bench_command(args: &[String]) -> Result<(), Box<dyn Error>> {
     let observe = args[0] != "baseline";
     let mut report = String::new();
     let result = if args[0] == "route-test" {
-        if args.len() != 1 {
-            return Err(USAGE.into());
-        }
-        tcp_test::verify_combined(&mut report)
+        let filters_only = match args.get(1).map(String::as_str) {
+            None => false,
+            Some("--filters") => true,
+            _ => return Err(USAGE.into()),
+        };
+        tcp_test::verify_combined(&mut report, filters_only)
     } else if args[0] == "tcp-test" {
         if args.len() != 1 {
             return Err(USAGE.into());

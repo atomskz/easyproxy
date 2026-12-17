@@ -61,6 +61,7 @@ fn open(dialog: Dialog) -> (Context, Window, Rect) {
     app.config.apps.push(Item {
         path: "example.exe".into(),
         enabled: true,
+        filter: Default::default(),
     });
     app.dialog = Some(dialog);
     // Let the area finish sizing, centering and fading in.
@@ -76,6 +77,7 @@ fn dialog_hints_and_carets_stay_centered_when_typing() {
     for (dialog, hint) in [
         (Dialog::Add, "Search by name or path…"),
         (Dialog::ByName, "Discord.exe"),
+        (Dialog::Filters(0), "IP or subnet, e.g. 192.168.1.0/24"),
         (Dialog::Auth, "Enter username"),
         (Dialog::Auth, "Enter password"),
     ] {
@@ -110,6 +112,7 @@ fn all_modals_close_from_the_top_right_and_fade_with_the_backdrop() {
         Dialog::Add,
         Dialog::ByName,
         Dialog::Details(0),
+        Dialog::Filters(0),
         Dialog::Info,
         Dialog::ConfirmHttp,
         Dialog::Auth,
@@ -168,4 +171,156 @@ fn remove_from_bottom_right_never_reuses_the_deleted_index() {
     frame(&ctx, &mut app, 1.02, click(remove));
     assert!(app.closing_popup.is_some());
     assert!(rx.try_recv().is_err());
+}
+
+fn text_center(output: &FullOutput, text: &str) -> Pos2 {
+    output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label {text}"))
+}
+
+#[test]
+fn filtered_row_opens_its_editor_from_the_funnel() {
+    let (ctx, mut app, _) = open(Dialog::Details(0));
+    app.dialog = None;
+    app.config.apps[0].filter.bypass_private = true;
+    let render = |app: &mut Window, time, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| app.view(ctx),
+        )
+    };
+    render(&mut app, 1., vec![]);
+    let output = render(&mut app, 1.1, vec![]);
+    let badge = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(22., 22.) && r.rect.top() > 270. => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    render(&mut app, 1.2, click(badge));
+    assert!(matches!(app.dialog, Some(Dialog::Filters(0))));
+}
+
+#[test]
+fn address_editor_checks_duplicates_and_removes_entries() {
+    let (ctx, mut app, _) = open(Dialog::Filters(0));
+    let mut time = 1.;
+    let mut send = |events| {
+        time += 0.1;
+        frame(&ctx, &mut app, time, events);
+        time += 0.1;
+        frame(&ctx, &mut app, time, vec![])
+    };
+    let mut output = send(vec![]);
+    for input in ["192.0.2.3/24", "192.0.2.0/24"] {
+        send(click(text_center(
+            &output,
+            "IP or subnet, e.g. 192.168.1.0/24",
+        )));
+        output = send(vec![Event::Paste(input.into())]);
+        output = send(click(text_center(&output, "Add")));
+    }
+    text_center(&output, "This address is already listed.");
+    // The duplicate is still in the input. Click the row below it.
+    let address = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "192.0.2.0/24" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    let rect = ctx.memory(|m| m.area_rect(Id::new("popup")).unwrap());
+    let output = send(click(pos2(rect.right() - 41., address.y)));
+    text_center(&output, "No addresses added");
+}
+
+#[test]
+fn live_filter_editor_validates_pending_changes_before_dispatch() {
+    let (ctx, mut app, _) = open(Dialog::Details(0));
+    let (commands, rx) = mpsc::channel();
+    let (_tx, events) = mpsc::channel();
+    app.worker = Some(Controller { commands, events });
+    app.state = State::Running;
+    let mut time = 1.;
+    let mut send = |app: &mut Window, events| {
+        time += 0.2;
+        frame(&ctx, app, time, events);
+        time += 0.2;
+        frame(&ctx, app, time, vec![])
+    };
+    let mut output = send(&mut app, vec![]);
+    for label in [
+        "Address filters",
+        "Only listed",
+        "Apply",
+        "Bypass private networks",
+        "IP or subnet, e.g. 192.168.1.0/24",
+    ] {
+        let point = text_center(&output, label);
+        output = send(&mut app, click(point));
+    }
+    assert!(matches!(app.dialog, Some(Dialog::Filters(0))));
+    assert!(rx.try_recv().is_err());
+    let output = send(&mut app, vec![Event::Paste("203.0.113.47/24".into())]);
+    send(&mut app, click(text_center(&output, "Apply")));
+    assert!(app.dialog.is_none());
+    let Command::Update(rules) = rx.try_recv().unwrap() else {
+        panic!("expected update")
+    };
+    assert!(app.config.apps[0].filter.is_default());
+    assert_eq!(app.state, State::Updating);
+    let filter = &rules[0].filter;
+    assert!(filter.bypass_private);
+    assert_eq!(filter.mode, FilterMode::Include);
+    assert_eq!(filter.addresses[0].to_string(), "203.0.113.0/24");
+    assert_eq!(app.pending.as_ref().unwrap().apps[0].filter, *filter);
+}
+
+#[test]
+fn dismissing_the_filter_editor_discards_changes() {
+    for cancel in [true, false] {
+        let (ctx, mut app, _) = open(Dialog::Filters(0));
+        let (commands, rx) = mpsc::channel();
+        let (_tx, events) = mpsc::channel();
+        app.worker = Some(Controller { commands, events });
+        app.state = State::Running;
+        let output = frame(&ctx, &mut app, 1., vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            1.1,
+            click(text_center(&output, "Bypass private networks")),
+        );
+        let output = frame(&ctx, &mut app, 1.2, vec![]);
+        let pos = if cancel {
+            text_center(&output, "Cancel")
+        } else {
+            ctx.memory(|m| m.area_rect(Id::new("popup")).unwrap())
+                .right_top()
+                + vec2(-36., 36.)
+        };
+        frame(&ctx, &mut app, 1.3, click(pos));
+        assert!(!matches!(app.dialog, Some(Dialog::Filters(_))));
+        assert!(rx.try_recv().is_err());
+        assert!(app.config.apps[0].filter.is_default());
+    }
 }

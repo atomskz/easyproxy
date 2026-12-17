@@ -18,6 +18,7 @@ harness = false
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
+ipnet = "2.12"
 base64 = "0.22.1"
 raw-window-handle = "0.6"
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }

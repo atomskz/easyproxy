@@ -10,6 +10,8 @@
   &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a>
   &nbsp; · &nbsp;
+  <a href="#address-filters">Address filters</a>
+  &nbsp; · &nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -50,9 +52,9 @@ Windows resolves the proxy hostname when you check the server or start routing. 
 | Type | Default address and port | TCP | UDP |
 | --- | --- | --- | --- |
 | **SOCKS5** | `127.0.0.1:10808` | Routed | Routed via `UDP ASSOCIATE` |
-| **HTTP** (CONNECT) | `127.0.0.1:10809` | Routed | Blocked for selected apps |
+| **HTTP** (CONNECT) | `127.0.0.1:10809` | Routed | Blocked for destinations routed through the proxy |
 
-SOCKS5 mode requires a server that supports `UDP ASSOCIATE` and a reachable UDP relay. Use it for voice calls and games. HTTP mode blocks UDP, which can interrupt calls and QUIC connections.
+SOCKS5 mode requires a server that supports `UDP ASSOCIATE` and a reachable UDP relay. Use it for voice calls and games. HTTP mode blocks UDP for proxied destinations, which can interrupt calls and QUIC connections. Addresses set to go directly keep both TCP and UDP.
 
 **Check** asks a loopback proxy to connect to a temporary listener on this PC. For any other address it asks the proxy to connect to `1.1.1.1:443` without sending application data. A proxy policy may block that destination. Only **Check** requests this test connection. For SOCKS5 it also checks whether the server accepts `UDP ASSOCIATE`. Test a call or game to confirm that UDP packets can travel both ways.
 
@@ -71,10 +73,39 @@ You can add, remove or toggle rules while routing is active. Apps without an ena
 | **Choose .exe file…** | Select a specific installation while the app is closed. |
 | **By process name** | Match every executable with that name under your Windows account, in any folder. |
 
-To change a rule, open the app's **…** menu, select **Remove from list**, then add the app again. If updates move the executable to a new folder, choose **By process name** when adding it.
+To change the executable or matching method, open the app's **…** menu, select **Remove from list**, then add the app again. If updates move the executable to a new folder, choose **By process name** when adding it. You can edit address filters in place.
 
 > [!IMPORTANT]
 > Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
+
+## Address filters
+
+Each app has its own destination list. For example, Chrome can reach a home router directly while using the proxy for websites. Other apps keep their own rules. Existing and newly added apps start with no filters.
+
+1. Open **Applications → … → Address filters** for the app. A blue funnel next to its name opens an existing filter directly.
+2. To reach a router, printer or NAS directly, enable **Bypass private networks**. For individual exceptions, enter an IPv4 or IPv6 address or a CIDR subnet and click **Add** or press **Enter**.
+3. Choose how to use the list, then click **Apply**. The app can stay open and routing can stay on.
+
+| Mode | Listed addresses | Other addresses |
+| --- | --- | --- |
+| **Exceptions** (default) | Direct | Proxy |
+| **Only listed** | Proxy | Direct |
+
+**Bypass private networks** takes priority in both modes. It sends `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7` directly, including private addresses on a VPN. If you only want to bypass one subnet, leave the switch off and add that subnet under **Exceptions**.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/filters-dark.png">
+    <img src=".github/assets/filters-light.png" width="430" alt="The Address filters dialog for Discord with private networks bypassed and three address exceptions">
+  </picture>
+</p>
+
+- Enter one destination at a time, such as `192.168.1.1`, `192.168.1.0/24` or `2001:db8::/32`. The editor normalizes subnets and rejects duplicates. Filters match destination IPs only. Hostnames, URLs and port numbers are unsupported.
+- **Only listed** requires at least one entry. Use **×** beside an address to remove it. To reset a filter, choose **Exceptions**, empty the list, disable **Bypass private networks** and click **Apply**. Closing the dialog discards unapplied changes.
+- Changing a filter affects new TCP connections and subsequent UDP packets. Established TCP connections keep their original route. Only proxied traffic counts toward the app's totals. Turning off an app's rule preserves its filters.
+
+> [!NOTE]
+> Address filters require a build newer than v0.1.2. If you installed the optional Windows service with v0.1.2 or earlier, stop routing and use **Settings → Windows service → Uninstall**, then **Install** from the new build. The older service can still run unfiltered rules. easyproxy rejects filtered rules on that service so it cannot silently ignore them.
 
 ## Daily use
 
@@ -93,13 +124,12 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 3. Once the service shows **Running**, set **Routing** to **On**.
 4. Make sure the network and proxy are available at sign-in. easyproxy retries for up to 30 seconds.
 
-> [!NOTE]
-> **Upgrading from v0.1.1 or earlier?** Existing loopback addresses and saved logins carry over. If you installed the optional Windows service, stop routing and use **Settings → Windows service → Uninstall**, then **Install** from the new version. This updates the service for remote proxies.
+When updating from v0.1.1 or earlier, existing loopback settings and saved logins carry over. Follow the [service upgrade instructions](#address-filters) to enable remote proxies and address filters.
 
 <details>
 <summary><strong>Command line</strong></summary>
 
-From an elevated PowerShell window, use `--proxy host:port` and put IPv6 addresses in brackets. Replace the sample server with your own. The CLI examples use proxies without authentication. Use the GUI for saved logins.
+From an elevated PowerShell window, use `--proxy host:port` and put IPv6 addresses in brackets. Replace the sample server with your own. CLI routing uses the supplied executable list independently of the desktop profile. Use the GUI for saved logins and per-app address filters.
 
 ```powershell
 .\bin\easyproxy.exe route socks5 --proxy proxy.example.com:1080 --seconds 60 Discord.exe
@@ -120,5 +150,7 @@ cargo build --release --locked --bins
 ```
 
 The preparation script downloads and verifies WinDivert. The build produces the desktop app and the `easyproxy.exe` command-line utility.
+
+Run `cargo test --release --locked` for the standard tests. For an optional live filter test, start SOCKS5 on `127.0.0.1:10808` and HTTP CONNECT on `127.0.0.1:10809`. Run `.\target\release\easyproxy.exe route-test --filters` in an elevated PowerShell window. This uses WinDivert on reserved test ports. Two clients send HTTP and DNS requests to `1.1.1.1`, then switch their address filters and repeat using the same UDP sockets.
 
 </details>

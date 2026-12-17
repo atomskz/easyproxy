@@ -117,6 +117,7 @@ enum RoutingAction {
 enum Dialog {
     Add,
     Details(usize),
+    Filters(usize),
     Info,
     ConfirmHttp,
     Settings,
@@ -144,6 +145,7 @@ struct Window {
     checking: Option<Receiver<Result<String, String>>>,
     notice: Option<(String, bool)>,
     dialog: Option<Dialog>,
+    filters: view::FilterDraft,
     closing_popup: Option<view::ClosingPopup>,
     query: String,
     focus_search: bool,
@@ -207,6 +209,7 @@ impl Window {
             pending: None,
             checking: None,
             dialog: None,
+            filters: Default::default(),
             closing_popup: None,
             query: String::new(),
             focus_search: false,
@@ -264,7 +267,7 @@ impl Window {
         match self.state {
             State::Idle
                 if self.config.apps.iter().any(|a| a.enabled)
-                    && !matches!(self.dialog, Some(Dialog::Auth)) =>
+                    && !matches!(self.dialog, Some(Dialog::Auth | Dialog::Filters(_))) =>
             {
                 Some(RoutingAction::Start(self.config.mode))
             }
@@ -340,6 +343,7 @@ impl Window {
         next.apps.push(Item {
             path,
             enabled: true,
+            filter: Default::default(),
         });
         self.update_list(next);
     }
@@ -374,7 +378,7 @@ impl Window {
         self.state = State::Idle;
         let paths = self.config.enabled();
         let mode = self.config.mode;
-        if let Err(e) = Rules::new(paths.clone(), mode, server) {
+        if let Err(e) = Rules::with_auth(paths.clone(), mode, server, None) {
             self.fail(e);
             return;
         }

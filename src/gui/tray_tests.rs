@@ -14,12 +14,13 @@ fn test_window() -> Window {
     config.apps.push(Item {
         path: "tray-fixture.exe".into(),
         enabled: true,
+        filter: Default::default(),
     });
     let mut app = Window::new(config, None, false);
     app.connect = |start, required| {
         assert!(!required, "a menu command is a manual start");
         assert!(matches!(start, Command::Start(Mode::Socks5, _, paths, None)
-            if paths.len() == 1 && paths[0].to_str() == Some("tray-fixture.exe")));
+            if paths.len() == 1 && paths[0].path.to_str() == Some("tray-fixture.exe")));
         let (commands, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         std::thread::spawn(move || {

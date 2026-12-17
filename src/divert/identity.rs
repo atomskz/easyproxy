@@ -187,9 +187,13 @@ fn table(local: SocketAddr, kind: Table) -> io::Result<Vec<u32>> {
     Err(io::Error::other("unstable owner table"))
 }
 
-fn matches_target(pid: u32, selected: &Rules) -> Result<Option<Arc<Grant>>, &'static str> {
+fn matches_target(
+    pid: u32,
+    selected: &Rules,
+    flow: Flow,
+) -> Result<Option<Arc<Grant>>, &'static str> {
     let Owner { path, created, .. } = lookup(pid).ok_or("process no longer available")?;
-    let Some(grant) = selected.grant(&path) else {
+    let Some(grant) = selected.grant_for(&path, flow.remote.ip()) else {
         return Ok(None);
     };
     if pid == std::process::id()
@@ -212,7 +216,7 @@ pub(super) fn tcp_target(flow: Flow, selected: &Rules) -> Result<Option<Arc<Gran
         let rows = table(flow.local, Table::Connecting(flow.remote))
             .map_err(|_| "TCP table unavailable")?;
         match rows.as_slice() {
-            [pid] => return matches_target(*pid, selected),
+            [pid] => return matches_target(*pid, selected, flow),
             [] if start.elapsed() < Duration::from_millis(5) => {
                 std::thread::sleep(Duration::from_millis(1))
             }
@@ -322,7 +326,7 @@ impl Owners {
     }
 
     pub(super) fn valid(&self, flow: Flow, b: &Binding) -> bool {
-        if b.grant.as_ref().is_some_and(|g| !g.valid()) {
+        if b.grant.as_ref().is_some_and(|g| !g.valid_udp()) {
             return false;
         }
         let ports = self.ports.lock().unwrap();
@@ -370,7 +374,7 @@ impl Owners {
             (_, [_]) => return Err("UDP table differs from socket PID"),
             _ => return Err("multiple UDP bindings"),
         };
-        let grant = matches_target(pid, selected)?;
+        let grant = matches_target(pid, selected, flow)?;
         let binding = Binding {
             pid,
             generation,

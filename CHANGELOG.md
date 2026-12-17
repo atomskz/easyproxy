@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Set destination filters for individual apps by executable path or process name. **Exceptions** sends listed addresses directly. **Only listed** sends only matching addresses to the proxy.
+- Enter individual IPv4 or IPv6 addresses and CIDR subnets. **Bypass private networks** takes priority over both modes and is off by default.
+- Open **Address filters** from the app's **…** menu or click the blue funnel next to a filtered app. The English and Russian interfaces explain both modes and validate entries.
+- Test live TCP and UDP filter changes with two clients using `route-test --filters`.
+
+### Changed
+
+- Filter changes apply to new TCP connections and subsequent UDP packets without restarting routing. Established TCP connections keep their route, and traffic counters retain their totals. Direct destinations bypass the HTTP mode UDP block.
+- Existing profiles keep their routing behavior. Disabling an app preserves its filters. Reinstall the optional Windows service in **Settings** to use filters with a service installed by v0.1.2 or earlier.
+
 ## [0.1.2] - 2026-12-17
 
 easyproxy now routes selected apps through a proxy on your PC, on your local network or on the internet.

@@ -3,6 +3,8 @@ pub mod bench;
 #[cfg(windows)]
 pub mod divert;
 #[cfg(windows)]
+pub mod filter;
+#[cfg(windows)]
 pub mod flow;
 pub mod probe;
 pub mod proxy;

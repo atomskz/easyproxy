@@ -4,7 +4,11 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../src/gui/ipc.rs"]
 mod ipc;
-use easyproxy::{divert::route::TestScope, tunnel::Mode};
+use easyproxy::{
+    divert::route::TestScope,
+    filter::{AppRule, FilterMode},
+    tunnel::Mode,
+};
 use ipc::{Command, Controller, Event};
 use std::io::{Read, Write};
 use std::{
@@ -26,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Command::Start(
                     Mode::Socks5,
                     Mode::Socks5.default_server().parse()?,
-                    vec![PathBuf::from(env!("CARGO_BIN_EXE_easyproxy"))],
+                    vec![PathBuf::from(env!("CARGO_BIN_EXE_easyproxy")).into()],
                     None,
                 ),
                 true,
@@ -96,8 +100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 password: "only".into(),
             };
             let locked = ipc::vault::Locked::seal(&c, Mode::Socks5, endpoint)?;
+            let mut first = AppRule::from(paths[0].clone());
+            first.filter.bypass_private = true;
+            first.filter.addresses.push("2001:db8::/32".parse()?);
             let session = Controller::spawn(
-                Command::Start(Mode::Socks5, endpoint, vec![paths[0].clone()], Some(locked)),
+                Command::Start(Mode::Socks5, endpoint, vec![first], Some(locked)),
                 test == "--with-service",
             );
             let next = || -> Result<Event, Box<dyn std::error::Error>> {
@@ -116,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 session
                     .commands
-                    .send(Command::Update(vec![env::current_exe()?]))?;
+                    .send(Command::Update(vec![env::current_exe()?.into()]))?;
                 loop {
                     match next()? {
                         Event::Sample(_) => continue,
@@ -134,16 +141,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("unexpected empty update result".into()),
                 }
             }
+            let mut second = AppRule::from(paths[1].clone());
+            second.filter.mode = FilterMode::Include;
             session
                 .commands
-                .send(Command::Update(vec![paths[1].clone()]))?;
+                .send(Command::Update(vec![second.clone()]))?;
+            loop {
+                match next()? {
+                    Event::Sample(_) => continue,
+                    Event::Rejected(err) if err.contains("at least one address") => break,
+                    _ => return Err("empty include list must be rejected".into()),
+                }
+            }
+            second.filter.addresses.push("192.0.2.0/24".parse()?);
+            session.commands.send(Command::Update(vec![second]))?;
             assert!(
                 matches!(next()?, Event::Applied(s) if s.apps.len()==2 && s.apps[1].path==paths[1])
             );
             session.commands.send(Command::Stop)?;
             assert!(matches!(next()?, Event::Stopped(s) if s.errors==0 && s.apps.len()==2));
             println!(
-                "PASS GUI IPC: DPAPI / SOCKS5 authentication / Start / Poll / invalid update rejected / Update / Stop"
+                "PASS GUI IPC: DPAPI / SOCKS5 authentication / Start / Poll / empty filters rejected / filtered Update / Stop"
             );
         }
         _ => println!(
@@ -160,7 +178,7 @@ fn traffic() -> Result<(), Box<dyn std::error::Error>> {
         Command::Start(
             Mode::Socks5,
             Mode::Socks5.default_server().parse()?,
-            vec![path.clone()],
+            vec![path.clone().into()],
             None,
         ),
         true,

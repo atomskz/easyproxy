@@ -1,6 +1,7 @@
 use super::ipc::vault::Locked;
 use easyproxy::{
     divert::route::{is_name, same_exe},
+    filter::{AddressFilter, AppRule},
     proxy::Endpoint,
     tunnel::Mode,
 };
@@ -16,6 +17,8 @@ use std::{
 pub struct Item {
     pub path: PathBuf,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "AddressFilter::is_default")]
+    pub filter: AddressFilter,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -139,6 +142,7 @@ impl Config {
                             config.apps.push(Item {
                                 enabled: is_name(&path) || path.is_file(),
                                 path,
+                                filter: AddressFilter::default(),
                             });
                         }
                     }
@@ -201,11 +205,14 @@ impl Config {
         let credentials = login.open(self.mode, endpoint)?;
         Locked::seal(&credentials, self.mode, server).map(Some)
     }
-    pub fn enabled(&self) -> Vec<PathBuf> {
+    pub fn enabled(&self) -> Vec<AppRule> {
         self.apps
             .iter()
             .filter(|a| a.enabled)
-            .map(|a| a.path.clone())
+            .map(|a| AppRule {
+                path: a.path.clone(),
+                filter: a.filter.clone(),
+            })
             .collect()
     }
     pub fn contains(&self, path: &Path) -> bool {
@@ -237,7 +244,7 @@ pub fn probe(mode: Mode, endpoint: Endpoint, locked: Option<Locked>) -> Result<S
     drop(stream);
     if mode == Mode::Http {
         tcp?;
-        return Ok("TCP CONNECT принят  ·  UDP будет заблокирован".into());
+        return Ok("TCP CONNECT принят  ·  UDP через прокси блокируется".into());
     }
     let udp = Association::open_with(server, auth.as_ref());
     match (tcp, udp) {
@@ -251,6 +258,36 @@ pub fn probe(mode: Mode, endpoint: Endpoint, locked: Option<Locked>) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_items_route_all_and_disabled_items_retain_filters() -> io::Result<()> {
+        let apps = serde_json::from_str(
+            r#"[{"path":"first.exe","enabled":true},{"path":"second.exe","enabled":false}]"#,
+        )?;
+        let mut profile = Config {
+            apps,
+            ..Default::default()
+        };
+        assert!(profile.enabled()[0].filter.is_default());
+        let filter = &mut profile.apps[1].filter;
+        filter.bypass_private = true;
+        filter.mode = easyproxy::filter::FilterMode::Include;
+        filter.addresses.push("2001:db8:1::/48".parse().unwrap());
+        let saved = serde_json::to_value(&profile)?;
+        assert!(saved["apps"][0].get("filter").is_none());
+        assert_eq!(
+            saved["apps"][1]["filter"]["addresses"][0],
+            "2001:db8:1::/48"
+        );
+        let mut restored: Config = serde_json::from_value(saved)?;
+        assert_eq!(restored.enabled().len(), 1);
+        restored.apps[1].enabled = true;
+        let rules = restored.enabled();
+        assert_eq!(rules[1].filter, profile.apps[1].filter);
+        assert!(!rules[1].filter.proxies("192.0.2.1".parse().unwrap()));
+        assert!(rules[0].filter.proxies("192.0.2.1".parse().unwrap()));
+        Ok(())
+    }
+
     #[test]
     fn legacy_loopback_profiles_migrate_without_changing_login_keys() -> io::Result<()> {
         for (ipv6, host, key) in [
@@ -407,6 +444,7 @@ mod tests {
             apps: vec![Item {
                 path: PathBuf::from(r"C:\Игры\A.exe"),
                 enabled: false,
+                filter: AddressFilter::default(),
             }],
             ..Config::default()
         };

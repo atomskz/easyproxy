@@ -13,6 +13,7 @@ pub fn message(text: &str, english: bool) -> String {
         .into();
     }
     for (ru, en) in [
+        ("Список не изменён. ", "No rules were changed. "),
         ("Прокси недоступен. ", "Proxy unavailable. "),
         ("TCP принят. UDP · ", "TCP accepted. UDP · "),
         ("UDP разрешён. CONNECT · ", "UDP accepted. CONNECT · "),
@@ -27,6 +28,18 @@ pub fn message(text: &str, english: bool) -> String {
         }
     }
     for (ru, en) in [
+        (
+            "Для фильтров адресов переустановите службу Windows в настройках",
+            super::ipc::service::UPGRADE,
+        ),
+        (
+            "В режиме «Только указанные» нужен хотя бы один адрес",
+            "Add at least one address in Only listed mode",
+        ),
+        (
+            "Введите IP-адрес или подсеть в формате CIDR",
+            "Enter an IP address or CIDR subnet",
+        ),
         (
             "Для автозапуска с правилами установите службу в настройках",
             super::ipc::service::REQUIRED,
@@ -118,8 +131,8 @@ pub fn message(text: &str, english: bool) -> String {
             "UDP relay address family mismatch",
         ),
         (
-            "TCP CONNECT принят  ·  UDP будет заблокирован",
-            "TCP CONNECT accepted  ·  UDP will be blocked",
+            "TCP CONNECT принят  ·  UDP через прокси блокируется",
+            "TCP CONNECT accepted  ·  Proxied UDP is blocked",
         ),
         (
             "TCP CONNECT и UDP ASSOCIATE приняты",

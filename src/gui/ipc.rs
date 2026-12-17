@@ -10,6 +10,7 @@ use easyproxy::{
         route::{Relay, Rules, Snapshot, TestScope},
         user_process,
     },
+    filter::AppRule,
     tunnel::Mode,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -50,11 +51,35 @@ use windows_sys::Win32::{
 };
 const MAX: usize = 512 * 1024;
 #[derive(Serialize, Deserialize)]
-pub enum Command {
-    Start(Mode, SocketAddr, Vec<PathBuf>, Option<vault::Locked>),
-    Update(Vec<PathBuf>),
+pub enum Command<T = AppRule> {
+    Start(Mode, SocketAddr, Vec<T>, Option<vault::Locked>),
+    Update(Vec<T>),
     Poll,
     Stop,
+}
+impl Command {
+    // A v1 service only accepts paths. Never silently discard an active filter.
+    fn legacy(self) -> Result<Command<PathBuf>, Event> {
+        let paths = |rules: Vec<AppRule>| {
+            rules
+                .into_iter()
+                .map(|rule| rule.filter.is_default().then_some(rule.path))
+                .collect::<Option<Vec<_>>>()
+        };
+        Ok(match self {
+            Self::Start(mode, server, rules, auth) => Command::Start(
+                mode,
+                server,
+                paths(rules).ok_or_else(|| Event::Failed(service::UPGRADE.into()))?,
+                auth,
+            ),
+            Self::Update(rules) => Command::Update(
+                paths(rules).ok_or_else(|| Event::Rejected(service::UPGRADE.into()))?,
+            ),
+            Self::Poll => Command::Poll,
+            Self::Stop => Command::Stop,
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub enum Event {
@@ -209,7 +234,7 @@ fn run_worker(
     send(pipe, &Event::Applied(relay.snapshot()?))?;
     loop {
         let event = match next(pipe)? {
-            Command::Update(paths) => match relay.update(paths) {
+            Command::Update(rules) => match relay.update_rules(rules) {
                 Ok(()) => Event::Applied(relay.snapshot()?),
                 Err(e) => Event::Rejected(e.to_string()),
             },
@@ -273,16 +298,24 @@ impl Controller {
         let (tx, events) = mpsc::sync_channel(4);
         thread::spawn(move || {
             let run = || -> io::Result<()> {
-                let mut pipe = match service::connect(required)? {
-                    Some(pipe) => pipe,
-                    None => launch()?,
+                let (mut pipe, legacy) = match service::connect(required)? {
+                    Some(connection) => connection,
+                    None => (launch()?, false),
                 };
+                fn exchange(pipe: &mut File, cmd: &impl Serialize) -> io::Result<Event> {
+                    send(pipe, cmd).map_err(|e| io::Error::other(format!("IPC write · {e}")))?;
+                    receive(pipe).map_err(|e| io::Error::other(format!("IPC read · {e}")))
+                }
                 let mut command = start;
                 loop {
-                    send(&mut pipe, &command)
-                        .map_err(|e| io::Error::other(format!("IPC write · {e}")))?;
-                    let event: Event = receive(&mut pipe)
-                        .map_err(|e| io::Error::other(format!("IPC read · {e}")))?;
+                    let event = if legacy {
+                        match command.legacy() {
+                            Ok(cmd) => exchange(&mut pipe, &cmd)?,
+                            Err(reason) => reason,
+                        }
+                    } else {
+                        exchange(&mut pipe, &command)?
+                    };
                     let done = matches!(event, Event::Failed(_) | Event::Stopped(_));
                     if matches!(event, Event::Sample(_)) {
                         if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(event) {
@@ -307,5 +340,27 @@ impl Controller {
             }
         });
         Self { commands, events }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_carries_filters_and_legacy_services_never_drop_them() {
+        let server = "127.0.0.1:10808".parse().unwrap();
+        let mut rule = AppRule::from(PathBuf::from("a.exe"));
+        let start = |r| Command::Start(Mode::Socks5, server, vec![r], None);
+        assert!(
+            matches!(start(rule.clone()).legacy(), Ok(Command::Start(_,_,paths,_)) if paths == [rule.path.clone()])
+        );
+        rule.filter.addresses.push("10.0.0.0/8".parse().unwrap());
+        let bytes = serde_json::to_vec(&start(rule.clone())).unwrap();
+        let cmd: Command = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(&cmd, Command::Start(_,_,rules,_) if rules[0] == rule));
+        assert!(matches!(cmd.legacy(), Err(Event::Failed(msg)) if msg == service::UPGRADE));
+        let update = Command::Update(vec![rule]);
+        assert!(matches!(update.legacy(), Err(Event::Rejected(msg)) if msg == service::UPGRADE));
     }
 }

@@ -203,7 +203,7 @@ impl Session {
         let worker = thread::Builder::new().spawn(move || {
             let run = || -> io::Result<()> {
                 let grant = owner.grant.as_ref().expect("selected UDP session");
-                if !grant.valid() {
+                if !grant.valid_udp() {
                     return Ok(());
                 }
                 identity::check_target(&ctx.rules)?;

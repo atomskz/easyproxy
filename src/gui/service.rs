@@ -33,8 +33,11 @@ pub use host::dispatch;
 pub use install::{install, remove};
 
 const NAME: *const u16 = w!("EasyProxyRouting");
-const PIPE: &str = r"\\.\pipe\easyproxy-routing-v1";
+const PIPE: &str = r"\\.\pipe\easyproxy-routing-v2";
+const LEGACY_PIPE: &str = r"\\.\pipe\easyproxy-routing-v1";
+// Keep the SCM command line stable so older installations can be removed.
 pub const PROTOCOL: &str = "--service-v1";
+pub const UPGRADE: &str = "Reinstall the Windows service in Settings to use address filters";
 pub const REQUIRED: &str = "Install the Windows service in Settings for automatic routing";
 pub const UNAVAILABLE: &str = "The easyproxy service is not running";
 const BUSY: &str = "Routing is already active in another window";
@@ -153,7 +156,7 @@ fn open_pipe(name: &str) -> io::Result<File> {
 
 /// Never transmit a configuration to a pipe that isn't owned by the SCM service.
 /// Identification-only QoS also prevents the server from impersonating the caller.
-pub fn connect(required: bool) -> io::Result<Option<File>> {
+pub fn connect(required: bool) -> io::Result<Option<(File, bool)>> {
     let start = Instant::now();
     loop {
         match status().map_err(|e| io::Error::other(format!("SCM · {e}")))? {
@@ -163,8 +166,14 @@ pub fn connect(required: bool) -> io::Result<Option<File>> {
                 return Err(io::Error::other(UNAVAILABLE));
             }
             State::Stopped => {}
-            State::Running(pid) => match open_pipe(PIPE) {
-                Ok(file) => {
+            State::Running(pid) => match open_pipe(PIPE).map(|p| (p, false)).or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    open_pipe(LEGACY_PIPE).map(|p| (p, true))
+                } else {
+                    Err(e)
+                }
+            }) {
+                Ok((file, legacy)) => {
                     let mut actual = 0;
                     if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut actual) }
                         == 0
@@ -173,7 +182,7 @@ pub fn connect(required: bool) -> io::Result<Option<File>> {
                     {
                         return Err(io::Error::other("Unexpected service pipe owner"));
                     }
-                    return Ok(Some(file));
+                    return Ok(Some((file, legacy)));
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     if start.elapsed() > Duration::from_millis(700) {

@@ -6,6 +6,7 @@ use crate::{
         route::{Relay, Rules, TestScope, matches_exe},
         udp,
     },
+    filter::{AddressFilter, AppRule, FilterMode},
     probe,
 };
 use std::{
@@ -58,7 +59,15 @@ fn read_port(r: &mut impl Read, ports: &mut Vec<u16>) -> io::Result<()> {
 }
 
 const NAMES: [&str; 2] = ["Rust", "PowerShell"];
-fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    None,
+    Application,
+    Filters,
+}
+
+fn phase(mode: Mode, selected: [bool; 2], change: Change, out: &mut String) -> io::Result<bool> {
+    let swap = change != Change::None;
     let source = concat!(
         "& {\n",
         include_str!("../../scripts/tcp-client.ps1"),
@@ -83,7 +92,7 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
             read_port(stdout, &mut tcp_ports)?;
         }
         read_port(stdout, &mut udp_ports)?;
-        if selected[i] {
+        if selected[i] || change == Change::Filters {
             paths.push(rule(path));
             names.push(NAMES[i]);
         }
@@ -96,7 +105,40 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
     if swap {
         out.push_str("Match by executable name without a path\n");
     }
-    let rules = Rules::new(paths, mode, server)?;
+    // Both clients use the same destination IP for TCP and UDP. Keep both
+    // rules enabled and invert only the destination matches between rounds.
+    let filtered = |second: bool| -> Vec<AppRule> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let address = match (i, second) {
+                    (0, false) => "1.1.1.0/24",
+                    (0, true) => "192.0.2.0/24",
+                    (_, false) => "1.1.1.1",
+                    (_, true) => "192.0.2.1",
+                };
+                AppRule {
+                    path: path.clone(),
+                    filter: AddressFilter {
+                        mode: if i == 0 {
+                            FilterMode::Include
+                        } else {
+                            FilterMode::Exclude
+                        },
+                        addresses: vec![address.parse().unwrap()],
+                        bypass_private: true,
+                    },
+                }
+            })
+            .collect()
+    };
+    let rules = if change == Change::Filters {
+        out.push_str("Both rules enabled. Rust includes a subnet, PowerShell excludes one IP.\n");
+        Rules::with_auth(filtered(false), mode, server, None)?
+    } else {
+        Rules::new(paths.clone(), mode, server)?
+    };
     let (traces, tcp_audit) = super::observer();
     let (marks, record) = split::observer();
     // Independently count datagram payload on the SOCKS5 loopback leg.
@@ -123,7 +165,10 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
     let mut samples = [[0u8; 66 * COUNT]; 2];
     let mut meters_ok = true;
     for round in 0..COUNT {
-        if swap && round == 1 {
+        if change == Change::Filters && round == 1 {
+            relay.update_rules(filtered(true))?;
+            out.push_str("Live filter change on the same UDP sockets and new TCP connections\n");
+        } else if swap && round == 1 {
             relay.update(vec![rule(&children[1].0)])?;
             out.push_str("Live update Rust -> PowerShell, same processes, UDP sockets and relay\n");
         }
@@ -185,7 +230,7 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
         }
     }
     out.push_str(&format!("TCP {}\nUDP {}\n", tcp.summary(), udp.summary()));
-    let n = names.len() as u64;
+    let n = selected.iter().filter(|&&b| b).count() as u64;
     let via = n * COUNT as u64;
     let direct = (2 - n) * COUNT as u64;
     let blocked = if mode == Mode::Http { via } else { 0 };
@@ -252,7 +297,13 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
         } else {
             "DIRECT"
         };
-        let udp_path = if swap {
+        let udp_path = if swap && mode == Mode::Http {
+            if proxy {
+                "BLOCK->DIRECT"
+            } else {
+                "DIRECT->BLOCK"
+            }
+        } else if swap {
             if proxy {
                 "SOCKS5->DIRECT"
             } else {
@@ -279,15 +330,20 @@ fn phase(mode: Mode, selected: [bool; 2], swap: bool, out: &mut String) -> io::R
     Ok(pass && traces.is_empty() && marks.is_empty())
 }
 
-pub fn verify(out: &mut String) -> io::Result<()> {
+pub fn verify(out: &mut String, filters_only: bool) -> io::Result<()> {
     out.push_str(&format!("Joint TCP + UDP test. Rust client.exe and Windows PowerShell .NET.\nEach client per phase: {COUNT} HTTP HEAD to {DEST}, {COUNT} DNS example.com to {}.\nVerify CONNECT, UDP relay frames, direct traffic and return bytes against client results.\n",split::DNS));
     let mut success = true;
     for mode in [Mode::Socks5, Mode::Http] {
-        for selected in [[true, false], [false, true], [true, true]] {
-            success &= phase(mode, selected, false, out)?;
+        success &= phase(mode, [true, false], Change::Filters, out)?;
+        if !filters_only {
+            for selected in [[true, false], [false, true], [true, true]] {
+                success &= phase(mode, selected, Change::None, out)?;
+            }
         }
     }
-    success &= phase(Mode::Socks5, [true, false], true, out)?;
+    if !filters_only {
+        success &= phase(Mode::Socks5, [true, false], Change::Application, out)?;
+    }
     if !success {
         return Err(io::Error::other("joint routing verification failed"));
     }

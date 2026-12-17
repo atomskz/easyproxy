@@ -1,5 +1,6 @@
 //! One live application list and proxy endpoint for the two packet paths.
 use super::{identity, tcp, udp};
+use crate::filter::{AddressFilter, AppRule};
 use crate::tunnel::Mode;
 use std::{
     fs, io,
@@ -65,12 +66,18 @@ pub(crate) struct Meter {
 }
 #[derive(Default, Debug)]
 pub(crate) struct Grant {
-    pub revoked: AtomicBool,
+    // All filter revisions in one activation share the TCP lifetime and meter.
+    revoked: Arc<AtomicBool>,
+    udp_obsolete: AtomicBool,
+    filter: AddressFilter,
     pub meter: Arc<Meter>,
 }
 impl Grant {
     pub fn valid(&self) -> bool {
         !self.revoked.load(Ordering::Acquire)
+    }
+    pub(super) fn valid_udp(&self) -> bool {
+        self.valid() && !self.udp_obsolete.load(Ordering::Acquire)
     }
     pub fn received(&self, n: usize) {
         self.meter.rx.fetch_add(n as u64, Ordering::Relaxed);
@@ -104,10 +111,15 @@ pub struct Rules {
 }
 impl Rules {
     pub fn new(paths: Vec<PathBuf>, mode: Mode, server: SocketAddr) -> io::Result<Arc<Self>> {
-        Self::with_auth(paths, mode, server, None)
+        Self::with_auth(
+            paths.into_iter().map(AppRule::from).collect(),
+            mode,
+            server,
+            None,
+        )
     }
     pub fn with_auth(
-        paths: Vec<PathBuf>,
+        rules: Vec<AppRule>,
         mode: Mode,
         server: SocketAddr,
         auth: Option<crate::socks::Credentials>,
@@ -117,9 +129,10 @@ impl Rules {
         // per ruleset, without sending any packets or binding the proxy port.
         let local_proxy =
             server.ip().is_loopback() || UdpSocket::bind(SocketAddr::new(server.ip(), 0)).is_ok();
-        let mut apps = Vec::<PathBuf>::new();
+        let mut apps = Vec::<(PathBuf, Arc<Grant>)>::new();
         let own = std::env::current_exe()?;
-        for path in paths {
+        for AppRule { path, filter } in rules {
+            filter.validate()?;
             let path = if is_name(&path) {
                 path
             } else if !path.is_absolute()
@@ -138,18 +151,25 @@ impl Rules {
             if matches_exe(&path, &own) {
                 return Err(io::Error::other("cannot proxy easyproxy itself"));
             }
-            if !apps.iter().any(|a| same_exe(a, &path)) {
-                if apps.iter().any(|a| overlap(a, &path)) {
+            if let Some((existing, grant)) = apps.iter().find(|(a, _)| overlap(a, &path)) {
+                if !same_exe(existing, &path) || grant.filter != filter {
                     return Err(io::Error::other("name and path rules overlap"));
                 }
-                apps.push(path);
+            } else {
+                apps.push((
+                    path,
+                    Arc::new(Grant {
+                        filter,
+                        ..Grant::default()
+                    }),
+                ));
             }
         }
         if apps.is_empty() {
             return Err(io::Error::other("no applications selected"));
         }
         Ok(Arc::new(Self {
-            apps: RwLock::new(apps.into_iter().map(|p| (p, Arc::default())).collect()),
+            apps: RwLock::new(apps),
             epoch: AtomicU64::new(0),
             mode,
             server,
@@ -174,6 +194,13 @@ impl Rules {
     pub(super) fn selects(&self, path: &Path) -> bool {
         self.grant(path).is_some()
     }
+    pub(super) fn grant_for(
+        &self,
+        path: &Path,
+        destination: std::net::IpAddr,
+    ) -> Option<Arc<Grant>> {
+        self.grant(path).filter(|g| g.filter.proxies(destination))
+    }
     pub(super) fn grant(&self, path: &Path) -> Option<Arc<Grant>> {
         self.apps
             .read()
@@ -188,18 +215,29 @@ impl Rules {
         let fresh = next.apps.read().unwrap();
         let mut current = self.apps.write().unwrap();
         for (path, g) in current.iter_mut() {
-            if !fresh.iter().any(|(p, _)| same_exe(path, p)) {
+            let Some((_, replacement)) = fresh.iter().find(|(p, _)| same_exe(path, p)) else {
                 g.revoked.store(true, Ordering::Release);
-            } else if !g.valid() {
+                continue;
+            };
+            if !g.valid() || g.filter != replacement.filter {
+                // Invalidate queued UDP sends and late replies too. Existing
+                // TCP streams retain their route until the app is disabled.
+                g.udp_obsolete.store(true, Ordering::Release);
                 *g = Arc::new(Grant {
                     meter: g.meter.clone(),
+                    revoked: if g.valid() {
+                        g.revoked.clone()
+                    } else {
+                        Arc::default()
+                    },
+                    filter: replacement.filter.clone(),
                     ..Grant::default()
                 });
             }
         }
-        for (path, _) in fresh.iter() {
+        for (path, grant) in fresh.iter() {
             if !current.iter().any(|(p, _)| same_exe(path, p)) {
-                current.push((path.clone(), Arc::default()));
+                current.push((path.clone(), grant.clone()));
             }
         }
         self.epoch.fetch_add(1, Ordering::Release);
@@ -363,7 +401,10 @@ impl Relay {
         Ok(Self { rules, tcp, udp })
     }
     pub fn update(&self, paths: Vec<PathBuf>) -> io::Result<()> {
-        let build = || Rules::new(paths, self.rules.mode, self.rules.server);
+        self.update_rules(paths.into_iter().map(AppRule::from).collect())
+    }
+    pub fn update_rules(&self, rules: Vec<AppRule>) -> io::Result<()> {
+        let build = || Rules::with_auth(rules, self.rules.mode, self.rules.server, None);
         let next = if let Some(c) = &self.rules.client {
             c.as_user(build)?.for_client(c.clone())?
         } else {
@@ -514,6 +555,41 @@ mod tests {
         assert!(!rule.active());
         rule.activate();
         assert!(rule.active());
+        Ok(())
+    }
+
+    #[test]
+    fn filter_edits_preserve_tcp_and_meters_and_expire_only_changed_udp_grants() -> io::Result<()> {
+        let a = AppRule::from(PathBuf::from("a.exe"));
+        let b = AppRule::from(PathBuf::from("b.exe"));
+        let server = "127.0.0.1:10808".parse().unwrap();
+        let build = |rules| Rules::with_auth(rules, Mode::Http, server, None);
+        let live = build(vec![a.clone(), b.clone()])?;
+        let ip = "192.168.1.1".parse().unwrap();
+        let original = live.grant_for(&a.path, ip).unwrap();
+        let other = live.grant_for(&b.path, ip).unwrap();
+        original.sent(25);
+        let mut changed = a.clone();
+        changed.filter.bypass_private = true;
+        assert!(build(vec![a.clone(), changed.clone()]).is_err());
+        let revision = build(vec![changed.clone(), b.clone()])?;
+        live.apply(&revision);
+        assert!(original.valid() && !original.valid_udp());
+        assert!(live.selects(&a.path) && live.grant_for(&a.path, ip).is_none());
+        assert!(other.valid_udp() && Arc::ptr_eq(&other, &live.grant_for(&b.path, ip).unwrap()));
+        let updated = live
+            .grant_for(&a.path, "192.0.2.3".parse().unwrap())
+            .unwrap();
+        original.sent(2);
+        updated.sent(5);
+        assert_eq!(live.traffic()[0].tx, 32);
+        let without_a = build(vec![b])?;
+        live.apply(&without_a);
+        assert!(!original.valid() && !updated.valid());
+        let restored = build(vec![a])?;
+        live.apply(&restored);
+        assert!(live.grant_for(&changed.path, ip).unwrap().valid_udp());
+        assert!(!original.valid() && !updated.valid_udp());
         Ok(())
     }
 
