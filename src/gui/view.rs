@@ -104,7 +104,7 @@ fn strong(size: f32) -> FontId {
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
-fn text(ui: &Ui, x: f32, y: f32, t: impl ToString, size: f32, c: Color32, bold: bool) {
+fn text(ui: &Ui, x: f32, y: f32, t: impl ToString, size: f32, c: Color32, bold: bool) -> Rect {
     ui.painter().text(
         pos2(x, y),
         Align2::LEFT_CENTER,
@@ -115,7 +115,7 @@ fn text(ui: &Ui, x: f32, y: f32, t: impl ToString, size: f32, c: Color32, bold: 
             FontId::proportional(size)
         },
         c,
-    );
+    )
 }
 fn middle(ui: &Ui, r: Rect, t: &str, c: Color32, size: f32) {
     ui.painter()
@@ -271,7 +271,27 @@ impl Window {
     fn header(&mut self, ui: &mut Ui, w: f32, p: Colors) {
         let tr = translator(self.config.prefs.english);
         logo(ui, rect(22., 20., 44., 44.));
-        text(ui, 79., 29., "easyproxy", 25., p.text, true);
+        let title = text(ui, 79., 29., "easyproxy", 25., p.text, true);
+        let version = text(
+            ui,
+            title.right() + 8.,
+            title.center().y + 4.,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            13.,
+            p.sub,
+            false,
+        );
+        let link = hit(ui, "repository", version.expand(3.), true).on_hover_text(tr(
+            "Открыть репозиторий easyproxy на GitHub",
+            "Open the easyproxy repository on GitHub",
+        ));
+        if link.hovered() {
+            line(ui, version.left_bottom(), version.right_bottom(), p.sub, 1.);
+        }
+        if link.clicked() {
+            ui.ctx()
+                .open_url(OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
+        }
         let label = self.state.label(self.config.prefs.english);
         let color = match self.state {
             State::Idle => p.gray,

@@ -173,15 +173,63 @@ fn remove_from_bottom_right_never_reuses_the_deleted_index() {
     assert!(rx.try_recv().is_err());
 }
 
-fn text_center(output: &FullOutput, text: &str) -> Pos2 {
+fn text_rect(output: &FullOutput, text: &str) -> Rect {
     output
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
+            Shape::Text(t) if t.galley.text() == text => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing label {text}"))
+}
+
+fn text_center(output: &FullOutput, text: &str) -> Pos2 {
+    text_rect(output, text).center()
+}
+
+#[test]
+fn version_fits_between_title_and_settings_at_minimum_width() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut app = Window::new(Config::default(), false);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| app.view(ctx));
+    let title = text_rect(&output, "easyproxy");
+    let version = text_rect(&output, concat!("v", env!("CARGO_PKG_VERSION")));
+    assert!(version.left() > title.right());
+    assert!(version.right() < crate::MIN.x - 216.);
+    assert!(version.height() < title.height());
+}
+
+#[test]
+fn clicking_the_version_opens_the_github_repository() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut app = Window::new(Config::default(), false);
+    let mut render = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.view(ctx),
+        )
+    };
+    let output = render(vec![]);
+    let version = text_center(&output, concat!("v", env!("CARGO_PKG_VERSION")));
+    let hover = render(vec![Event::PointerMoved(version)]);
+    assert_eq!(hover.platform_output.cursor_icon, CursorIcon::PointingHand);
+    let clicked = render(click(version));
+    assert!(clicked.platform_output.commands.iter().any(|cmd| {
+        matches!(cmd, OutputCommand::OpenUrl(url) if url.url == "https://github.com/atomskz/easyproxy")
+    }));
 }
 
 #[test]
