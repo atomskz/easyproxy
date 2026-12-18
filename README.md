@@ -18,7 +18,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/easyproxy-dark.png">
-    <img src=".github/assets/easyproxy-light.png" width="460" alt="The easyproxy window with proxy.example.com on port 1080, the Discord rule enabled and the Chrome rule disabled">
+    <img src=".github/assets/easyproxy-light.png" width="460" alt="The proxy selector offers SOCKS5, HTTP and HTTPS. Discord uses SOCKS5 at proxy.example.com on port 1080. Chrome connects directly.">
   </picture>
 </p>
 
@@ -26,15 +26,27 @@
 
 easyproxy is a Rust desktop app for **Windows 11 x64**. It routes selected apps through an existing **SOCKS5**, **HTTP** or **HTTPS** proxy without changing each app's network settings. The server can run on your PC, on your LAN or on the internet.
 
-This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP or HTTPS CONNECT](#proxy-settings).
+This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP CONNECT](#proxy-settings) or [HTTPS CONNECT](#https-proxies). If you already use easyproxy, follow the [upgrade steps](#updates-and-settings) first.
 
-1. Open the [latest release](https://github.com/atomskz/easyproxy/releases/latest) and download the Windows x64 ZIP under **Assets**. Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
+1. Download the Windows x64 ZIP under **Assets** on the [latest release](https://github.com/atomskz/easyproxy/releases/latest) page. [Verify the download](#verify-the-download) and extract the entire ZIP into a new folder. Keep `bin` and `vendor` together. WinDivert is included.
 2. Open `bin\easyproxy-gui.exe`. To switch between English and Russian, click the gear in the top right and choose a language in the first row.
 3. Under **Proxy server**, select **SOCKS5**. Enter your server's IP address or hostname in **Address** and its port in **Port**. Use **Login** if the server requires credentials, then click **Check**.
 4. Choose **Applications → Add → By process name**, enter `Discord.exe` and click **Save**. Leave Chrome off the list or disable its rule.
 5. Click **Start** and approve the Windows prompt if asked. Once you see **Routing enabled**, restart Discord and join a voice channel.
 
 Watch the counters next to `Discord.exe` to confirm that data is flowing through the proxy. The **green dot** means the process is running. The **blue switch** means its rule is enabled.
+
+### Verify the download
+
+For [easyproxy 0.3.0](https://github.com/atomskz/easyproxy/releases/tag/v0.3.0), save the [Windows x64 ZIP](https://github.com/atomskz/easyproxy/releases/download/v0.3.0/easyproxy-0.3.0-windows-x64.zip) and its [SHA-256 file](https://github.com/atomskz/easyproxy/releases/download/v0.3.0/easyproxy-0.3.0-windows-x64.zip.sha256) in the same folder. Open PowerShell in that folder and run the following before extracting the archive.
+
+```powershell
+$zip = 'easyproxy-0.3.0-windows-x64.zip'
+$expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
+(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
+```
+
+Continue only if the result is `True`. If it is `False`, download both files again from the same release.
 
 ## Proxy settings
 
@@ -57,16 +69,30 @@ Windows resolves the proxy hostname when you check the server or start routing. 
 
 SOCKS5 mode requires a server that supports `UDP ASSOCIATE` and a reachable UDP relay. Use it for voice calls and games. HTTP and HTTPS block UDP for proxied destinations, which can interrupt calls and QUIC connections. Addresses set to go directly keep both TCP and UDP.
 
+### HTTPS proxies
+
 Choose **HTTPS** if your proxy accepts HTTP/1.1 CONNECT over TLS. Enter the DNS name on its certificate, such as `proxy.example.com`, and the TLS listener port (usually `443`). A plain HTTP proxy on port 443 still requires **HTTP**. Both modes can carry an application's own HTTPS connections.
+
+Use **Login** if the proxy requires HTTP Basic authentication, then click **Check**. A successful check reports **TLS and CONNECT accepted**. When you click **Start**, choose **Start with UDP blocked** to confirm the routing policy.
 
 - easyproxy uses rustls with TLS 1.2 or 1.3. It reads trusted roots from Windows at startup of the routing session and for each **Check**. The proxy must send its intermediate certificates. The chain, validity period and configured hostname or IP must pass verification.
 - For a hostname, easyproxy sends the original DNS name as SNI even after Windows selects an IP. A literal IPv4 or IPv6 address must match an IP entry in the certificate's subject alternative names.
 - Routing starts with a TLS handshake to the proxy. Each new tunnel verifies TLS before sending CONNECT or optional Basic credentials. The connection stays encrypted through the last payload byte. TLS failures never trigger a retry over HTTP.
 - The proxy can see the destination and any unencrypted application data. easyproxy leaves the application's own TLS session intact and installs no certificates. Traffic totals exclude the proxy handshake and TLS framing.
 
-If **Check** reports a certificate problem, verify the address, Windows clock and proxy certificate chain. A TLS timeout or handshake failure can indicate a wrong port. HTTP 407 means the proxy requires valid authentication. Other CONNECT refusals can reflect destination restrictions.
+### Connection checks and saved logins
 
 **Check** asks a loopback proxy to connect to a temporary listener on this PC. For any other address it asks the proxy to connect to `1.1.1.1:443` without sending application data. A proxy policy may block that destination. Only **Check** requests this test connection. For SOCKS5 it also checks whether the server accepts `UDP ASSOCIATE`. Test a call or game to confirm that UDP packets can travel both ways.
+
+| If the check fails | What to check |
+| --- | --- |
+| Proxy unavailable | Confirm that the address resolves and the proxy is listening on the configured port. |
+| Untrusted proxy certificate | Ask the proxy operator to check the intermediate certificates and confirm that Windows trusts the issuing root. |
+| Certificate expired or not yet valid | Check the Windows clock and the certificate's validity dates. |
+| Certificate does not match the host | Enter the name on the proxy certificate. Use a literal IP only if the certificate lists that IP. |
+| TLS handshake failed or timed out | Confirm that the port accepts TLS connections and the proxy supports TLS 1.2 or 1.3. |
+| HTTP 407 | Open **Login** for the selected type, host and port. Check the credentials and confirm the proxy accepts Basic authentication. |
+| HTTP CONNECT refused | Check whether the proxy allows the requested destination and port. |
 
 **Login** saves credentials encrypted by Windows for your user profile. They apply only to the same proxy type, host and port. Switching from a hostname to its IP address uses a separate login.
 
@@ -122,9 +148,6 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - **Only listed** requires at least one entry. Use **×** beside an address to remove it. To reset a filter, choose **Exceptions**, empty the list, disable **Bypass private networks** and click **Apply**. Closing the dialog discards unapplied changes.
 - Changing a filter affects new TCP connections and subsequent UDP packets. Established TCP connections keep their original route. Only proxied traffic counts toward the app's totals. Turning off an app's rule preserves its filters.
 
-> [!NOTE]
-> If you use the optional Windows service from an earlier release, [update it from Settings](#updates-and-settings) before routing.
-
 ## Daily use
 
 - **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. The session total includes removed and disabled apps. The app keeps individual counters for up to 128 recently disabled or removed apps within a 64 KiB path budget. Starting a new session resets all counters.
@@ -143,8 +166,6 @@ Open **Details → Statistics** to see how many TCP tunnels and UDP associations
 - **Unknown owner** covers outgoing traffic across the system. Unresolved traffic can go directly. A missed owner lookup can also correspond to a verified stale SYN that was discarded. This warning alone cannot identify the application or confirm a direct connection.
 - **Copy report** copies aggregate totals and changes for the last 48 observed session hours in the current interface language. The first hour starts with routing. The last hour can be partial. The report omits application names, process IDs, addresses, paths, credentials and packet contents.
 - Copy the report before the next session or before exiting. Clearing the log leaves the report intact. No report is saved automatically.
-
-Version 0.3.0 uses IPC 15 to carry the proxy hostname and TLS error categories. The 0.2.2 service uses IPC 14. If you use the optional Windows service, update it from **Settings** before starting routing.
 
 ### UDP socket ownership
 
@@ -167,7 +188,10 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 
 ## Updates and settings
 
-1. Stop routing and choose **Exit** from the tray menu. Extract the new archive with its `bin` and `vendor` folders together.
+> [!IMPORTANT]
+> If you installed the optional Windows service with 0.2.2, update it before routing with 0.3.0. The desktop app now uses IPC 15 to send the proxy hostname and report TLS errors. The 0.2.2 service uses IPC 14.
+
+1. [Verify the download](#verify-the-download), stop routing and choose **Exit** from the tray menu. Extract the entire archive into a new folder with `bin` and `vendor` together.
 2. Open `bin\easyproxy-gui.exe` once from the new location. If **Launch at Windows sign-in** is enabled, easyproxy updates the saved path automatically. This also applies when you move the folder without changing versions.
 3. If **Settings → Windows service** shows **Update required**, click **Update** and approve one administrator prompt. Wait for **Running**, then turn routing back on.
 
@@ -180,7 +204,7 @@ The desktop app saves settings in `%LOCALAPPDATA%\easyproxy\settings.json`. If i
 <details>
 <summary><strong>Command line</strong></summary>
 
-From an elevated PowerShell window, use `--proxy host:port` and put IPv6 addresses in brackets. Replace the sample server with your own. CLI routing uses the supplied executable list independently of the desktop profile. Use the GUI for saved logins and per-app address filters.
+Open an elevated PowerShell window in the extracted folder. Replace the sample server with your own and put IPv6 addresses in brackets. The CLI runs independently of the desktop profile. Specify at least one executable name or path on the command line or in an `--apps` file. Use the desktop app for saved logins and per-app address filters.
 
 ```powershell
 .\bin\easyproxy.exe route socks5 --proxy proxy.example.com:1080 --seconds 60 Discord.exe
@@ -189,9 +213,9 @@ From an elevated PowerShell window, use `--proxy host:port` and put IPv6 address
 .\bin\easyproxy.exe route socks5 --apps .\apps.txt
 ```
 
-In HTTPS mode, `--proxy proxy.example.com` uses port 443. Omitting `--proxy` selects `127.0.0.1:443`. Use `route` to enforce the UDP block. The separate `route-tcp` diagnostic command handles only TCP and leaves all UDP on its normal route.
+`route` runs for 60 seconds by default. Use `--seconds` to choose a duration from 1 to 3600 seconds. In HTTPS mode, `--proxy proxy.example.com` uses port 443. Omitting `--proxy` selects `127.0.0.1:443`. Use `route` to enforce the UDP block. The separate `route-tcp` diagnostic command handles only TCP and leaves all UDP on its normal route.
 
-For `--apps`, enter one executable name or absolute path per line. See [apps.example.txt](apps.example.txt). The desktop app never imports this file automatically. Run `easyproxy.exe --help` for all commands.
+For `--apps`, enter one executable name or absolute path per line. See [apps.example.txt](apps.example.txt). The desktop app never imports this file automatically. Run `.\bin\easyproxy.exe --help` for all commands.
 
 </details>
 
