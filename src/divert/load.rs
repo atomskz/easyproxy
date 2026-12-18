@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
@@ -32,8 +32,10 @@ use windows_sys::Win32::{
     },
 };
 
-async fn echo(mut client: TcpStream, mode: Mode) -> io::Result<()> {
-    client.set_nodelay(true)?;
+async fn echo(
+    mut client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    mode: Mode,
+) -> io::Result<()> {
     let mut buf = vec![0; 65535];
     if mode == Mode::Socks5 {
         client.read_exact(&mut buf[..3]).await?;
@@ -69,13 +71,15 @@ async fn echo(mut client: TcpStream, mode: Mode) -> io::Result<()> {
             }
         }
         client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+        client.flush().await?;
     }
     loop {
         let n = client.read(&mut buf).await?;
         if n == 0 {
-            return Ok(());
+            return client.shutdown().await;
         }
         client.write_all(&buf[..n]).await?;
+        client.flush().await?;
     }
 }
 
@@ -158,6 +162,7 @@ impl Batch {
         exe: &std::path::Path,
         port: u16,
         relay: &Relay,
+        mode: Mode,
         log: &mut File,
     ) -> io::Result<bool> {
         let Self { tcp, udp, rounds } = self;
@@ -208,7 +213,12 @@ impl Batch {
         Ok(opened == (tcp_ok, udp_ok)
             && remaining == (0, 0)
             && tcp_ok == u64::from(tcp).min(super::tcp::MAX_ACTIVE as u64)
-            && udp_ok == u64::from(udp).min(super::udp::MAX_SESSIONS as u64)
+            && udp_ok
+                == if mode.tcp_only() {
+                    0
+                } else {
+                    u64::from(udp).min(super::udp::MAX_SESSIONS as u64)
+                }
             && t == tcp_ok * u64::from(rounds)
             && u == udp_ok * u64::from(rounds))
     }
@@ -242,16 +252,35 @@ fn run(log: &mut File) -> io::Result<()> {
         ),
         (Mode::Http, vec![case(128, 0, 12)]),
         (Mode::Http, vec![case(256, 0, 12); 3]),
+        (
+            Mode::Https,
+            vec![case(128, 4, 12), case(256, 0, 12), case(256, 0, 12)],
+        ),
     ] {
         let listener = rt.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
         let server = listener.local_addr()?;
         let port = server.port();
+        let mut rules = Rules::new(vec![exe.clone()], mode, server)?;
+        let tls = if mode == Mode::Https {
+            let (client, config) = crate::tunnel::tls::tests::pair();
+            Arc::get_mut(&mut rules).unwrap().tls = Some(Arc::new(client));
+            Some(tokio_rustls::TlsAcceptor::from(config))
+        } else {
+            None
+        };
         let proxy = rt.spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(echo(client, mode));
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    client.set_nodelay(true)?;
+                    if let Some(tls) = tls {
+                        echo(tls.accept(client).await?, mode).await
+                    } else {
+                        echo(client, mode).await
+                    }
+                });
             }
         });
-        let mut rules = Rules::new(vec![exe.clone()], mode, server)?;
         Arc::get_mut(&mut rules).unwrap().load_port = Some(port);
         let filter = format!(
             "({}) or ({})",
@@ -271,13 +300,20 @@ fn run(log: &mut File) -> io::Result<()> {
         writeln!(log, "{mode:?}")?;
         let mut tcp_excess = 0;
         let mut udp_excess = 0;
+        let mut expected_blocked = 0;
         let mut bytes = 0;
         for batch in batches {
-            passed &= batch.exercise(&exe, port, &relay, log)?;
+            passed &= batch.exercise(&exe, port, &relay, mode, log)?;
             let tcp = u64::from(batch.tcp).min(super::tcp::MAX_ACTIVE as u64);
-            let udp = u64::from(batch.udp).min(super::udp::MAX_SESSIONS as u64);
+            let udp = if mode.tcp_only() {
+                expected_blocked += u64::from(batch.udp);
+                0
+            } else {
+                let accepted = u64::from(batch.udp).min(super::udp::MAX_SESSIONS as u64);
+                udp_excess += u64::from(batch.udp) - accepted;
+                accepted
+            };
             tcp_excess += u64::from(batch.tcp) - tcp;
-            udp_excess += u64::from(batch.udp) - udp;
             bytes += (tcp + udp) * (1 + u64::from(batch.rounds)) * 1024;
             let snap = relay.snapshot()?;
             let d = snap.diagnostics;
@@ -315,7 +351,8 @@ fn run(log: &mut File) -> io::Result<()> {
         let (tu, te) = tcp_stats.health();
         let (uu, ue, blocked) = udp_stats.health();
         passed &= leaked == 0
-            && tu + uu + blocked == 0
+            && tu + uu == 0
+            && blocked == expected_blocked
             && tcp_denied >= tcp_excess
             && (tcp_excess != 0 || tcp_denied == 0)
             && udp_denied == udp_excess

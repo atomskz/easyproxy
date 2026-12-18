@@ -21,6 +21,11 @@ pub fn probe(mode: Mode, endpoint: Endpoint, locked: Option<Locked>) -> Result<S
     } else {
         SocketAddr::from(([1, 1, 1, 1], 443))
     };
+    if mode == Mode::Https {
+        tunnel::tls::check(stream, &endpoint, dest, auth.as_ref())
+            .map_err(|e| format!("CONNECT · {e}"))?;
+        return Ok("TLS и CONNECT приняты  ·  UDP через прокси блокируется".into());
+    }
     let tcp = tunnel::establish_with(&mut stream, mode, dest, auth.as_ref())
         .map_err(|e| format!("CONNECT · {e}"));
     drop(stream);
@@ -41,6 +46,37 @@ pub fn probe(mode: Mode, endpoint: Endpoint, locked: Option<Locked>) -> Result<S
 mod tests {
     use super::*;
     use std::io::{self, Write};
+    #[test]
+    fn https_check_rejects_plain_http_without_sending_a_login() -> io::Result<()> {
+        use std::{io::Read, net::TcpListener, thread, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = Endpoint::Ip(listener.local_addr()?);
+        let login = Locked::seal(
+            &easyproxy::socks::Credentials {
+                username: "test".into(),
+                password: "only".into(),
+            },
+            Mode::Https,
+            &endpoint,
+        )?;
+        let mock = thread::spawn(move || -> io::Result<()> {
+            let (mut s, _) = listener.accept()?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut hello = [0; 4096];
+            assert!(s.read(&mut hello)? > 0);
+            assert_eq!(hello[0], 0x16);
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+            let mut tail = vec![];
+            s.read_to_end(&mut tail)?;
+            assert!(!tail.windows(7).any(|w| w == b"CONNECT"));
+            Ok(())
+        });
+        let error = probe(Mode::Https, endpoint, Some(login)).unwrap_err();
+        assert!(error.contains("TLS handshake failed"));
+        assert!(!error.contains("only"));
+        mock.join().unwrap()
+    }
+
     #[test]
     #[ignore = "requires a non-loopback IPv4 interface"]
     fn non_loopback_connect_and_udp_round_trip() -> io::Result<()> {

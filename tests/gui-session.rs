@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("--direct-client") => easyproxy::tcp_test::client(true)?,
         Some("--service-traffic") => traffic()?,
+        Some("--https-service") => https_service()?,
         Some("--outdated-service") => {
             use ipc::service::{self, State};
             assert_eq!(service::status()?, State::UpdateRequired);
@@ -39,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let session = Controller::spawn(
                 Command::Start(
                     Mode::Socks5,
-                    Mode::Socks5.default_server(),
+                    Mode::Socks5.default_server().into(),
                     vec![PathBuf::from(env!("CARGO_BIN_EXE_easyproxy")).into()],
                     None,
                 ),
@@ -115,7 +116,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             first.filter.bypass_private = true;
             first.filter.addresses.push("2001:db8::/32".parse()?);
             let session = Controller::spawn(
-                Command::Start(Mode::Socks5, endpoint, vec![first.clone()], Some(locked)),
+                Command::Start(
+                    Mode::Socks5,
+                    endpoint.into(),
+                    vec![first.clone()],
+                    Some(locked),
+                ),
                 test == "--with-service",
             );
             let next = || -> Result<Event, Box<dyn std::error::Error>> {
@@ -188,6 +194,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+// Exercise the installed service's real TLS preflight without putting any
+// temporary certificates in Windows or allowing a routing session to start.
+fn https_service() -> Result<(), Box<dyn std::error::Error>> {
+    use easyproxy::{proxy::Endpoint, tunnel::Resolved};
+    use tokio_rustls::rustls::{
+        self, ServerConfig, ServerConnection, pki_types::PrivatePkcs8KeyDer,
+    };
+    const HOST: &str = "proxy.example.test";
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let address = proxy.local_addr()?;
+    let endpoint = Endpoint::new(HOST, address.port())?;
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.into()])?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )?;
+    let fixture = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = proxy.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(8)))?;
+        let mut connection = ServerConnection::new(Arc::new(config)).unwrap();
+        assert!(connection.complete_io(&mut socket).is_err());
+        assert_eq!(connection.server_name(), Some(HOST));
+        Ok(())
+    });
+    let login = ipc::vault::Locked::seal(
+        &easyproxy::socks::Credentials {
+            username: "test".into(),
+            password: "example-secret".into(),
+        },
+        Mode::Https,
+        &endpoint,
+    )?;
+    let session = Controller::spawn(
+        Command::Start(
+            Mode::Https,
+            Resolved::new(&endpoint, address)?,
+            vec![PathBuf::from("easyproxy-test-client.exe").into()],
+            Some(login),
+        ),
+        true,
+    );
+    match session.events.recv_timeout(Duration::from_secs(15))? {
+        Event::Failed(reason) if reason == "Untrusted proxy certificate" => {}
+        Event::Failed(reason) => return Err(reason.into()),
+        _ => return Err("untrusted proxy accepted".into()),
+    }
+    fixture.join().unwrap()?;
+    println!("PASS service HTTPS preflight preserved SNI and rejected a temporary certificate");
+    Ok(())
+}
+
 fn traffic() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::{Command as Process, Stdio};
     // SAFETY: IsUserAnAdmin queries the calling thread without pointer arguments.
@@ -196,7 +258,7 @@ fn traffic() -> Result<(), Box<dyn std::error::Error>> {
     let session = Controller::spawn(
         Command::Start(
             Mode::Socks5,
-            Mode::Socks5.default_server(),
+            Mode::Socks5.default_server().into(),
             vec![path.clone().into()],
             None,
         ),

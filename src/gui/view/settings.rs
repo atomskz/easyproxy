@@ -101,12 +101,12 @@ impl Window {
                         "Automatic routing requires the Windows service.",
                     ),
                 );
-            } else if self.config.mode == Mode::Http {
+            } else if self.config.mode.tcp_only() {
                 ui.colored_label(
                     p.warn,
                     tr(
-                        "HTTP блокирует UDP для адресов, направленных через прокси.",
-                        "HTTP blocks UDP for destinations routed through the proxy.",
+                        "HTTP и HTTPS блокируют UDP для адресов, направленных через прокси.",
+                        "HTTP and HTTPS block UDP for destinations routed through the proxy.",
                     ),
                 );
             } else {

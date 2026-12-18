@@ -1,43 +1,97 @@
 //! CONNECT handshakes for TCP proxies. Preserve read-ahead data.
-use crate::socks;
+pub mod tls;
+use crate::{proxy::Endpoint, socks};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const LIMIT: usize = 16 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum Mode {
     Socks5,
     Http,
+    Https,
 }
 impl Mode {
+    pub fn tcp_only(self) -> bool {
+        matches!(self, Self::Http | Self::Https)
+    }
+
     pub fn default_server(self) -> SocketAddr {
         let port = match self {
             Self::Socks5 => 10808,
             Self::Http => 10809,
+            Self::Https => 443,
         };
         SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
     }
 
-    pub fn resolve_server(self, server: Option<&str>) -> io::Result<SocketAddr> {
-        match server {
-            Some(endpoint) => endpoint.parse::<crate::proxy::Endpoint>()?.select(),
-            None => Ok(self.default_server()),
-        }
+    pub fn resolve_server(self, server: Option<&str>) -> io::Result<Resolved> {
+        let endpoint = match server {
+            Some(value) if self == Self::Https => value
+                .parse::<Endpoint>()
+                .or_else(|_| Endpoint::new(value, self.default_server().port()))?,
+            Some(value) => value.parse::<Endpoint>()?,
+            None => Endpoint::Ip(self.default_server()),
+        };
+        Resolved::new(&endpoint, endpoint.select()?)
     }
 
     pub fn request(self, dest: SocketAddr) -> Vec<u8> {
         match self {
-            Self::Http => format!("CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n").into_bytes(),
+            Self::Http | Self::Https => {
+                format!("CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n").into_bytes()
+            }
             Self::Socks5 => {
                 let mut cmd = vec![5, 1, 0];
                 socks::address(&mut cmd, dest);
                 cmd
             }
+        }
+    }
+}
+
+// DNS runs once in the controller. The worker dials only the selected IP.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Resolved {
+    pub address: SocketAddr,
+    hostname: Option<String>,
+}
+
+impl From<SocketAddr> for Resolved {
+    fn from(address: SocketAddr) -> Self {
+        Self {
+            address,
+            hostname: None,
+        }
+    }
+}
+
+impl Resolved {
+    pub fn new(endpoint: &Endpoint, address: SocketAddr) -> io::Result<Self> {
+        let hostname = match endpoint {
+            Endpoint::Host(name, port) if *port == address.port() => Some(name.clone()),
+            Endpoint::Ip(ip) if *ip == address => None,
+            _ => return Err(invalid("proxy credentials do not match endpoint")),
+        };
+        Ok(Self { address, hostname })
+    }
+
+    pub fn endpoint(&self) -> io::Result<Endpoint> {
+        crate::proxy::validate(self.address)?;
+        match &self.hostname {
+            Some(name) => match Endpoint::new(name, self.address.port())? {
+                e @ Endpoint::Host(..) => Ok(e),
+                _ => Err(invalid("invalid proxy hostname")),
+            },
+            None => Ok(Endpoint::Ip(self.address)),
         }
     }
 }
@@ -73,15 +127,19 @@ fn socks_reply(mut r: impl Read) -> io::Result<()> {
     r.read_exact(&mut [0u8; 257][..len + 2])
 }
 
-// Use a bounded reader. Never discard tunnel bytes delivered with the headers.
-fn http_reply(mut r: impl Read) -> io::Result<()> {
-    let mut header = Vec::new();
-    for _ in 0..LIMIT {
-        let mut byte = [0];
-        r.read_exact(&mut byte)?;
-        header.push(byte[0]);
+// Count interim responses against the same limit on both transports.
+#[derive(Default)]
+struct HttpReply {
+    header: Vec<u8>,
+    bytes: usize,
+}
+impl HttpReply {
+    fn push(&mut self, byte: u8) -> io::Result<bool> {
+        self.bytes += 1;
+        let header = &mut self.header;
+        header.push(byte);
         if !header.ends_with(b"\r\n\r\n") {
-            continue;
+            return self.incomplete();
         }
         let first = header.split(|b| *b == b'\r').next().unwrap();
         let mut parts = first.split(|b| *b == b' ');
@@ -99,7 +157,7 @@ fn http_reply(mut r: impl Read) -> io::Result<()> {
                     "HTTP 407: proxy authentication required",
                 ));
             }
-            [b'2', ..] => return Ok(()),
+            [b'2', ..] => return Ok(true),
             [b'1', ..] if status != b"101" => header.clear(),
             _ => {
                 return Err(io::Error::new(
@@ -108,8 +166,25 @@ fn http_reply(mut r: impl Read) -> io::Result<()> {
                 ));
             }
         }
+        self.incomplete()
     }
-    Err(invalid("HTTP CONNECT headers exceed 16 KiB"))
+    fn incomplete(&self) -> io::Result<bool> {
+        if self.bytes >= LIMIT {
+            return Err(invalid("HTTP CONNECT headers exceed 16 KiB"));
+        }
+        Ok(false)
+    }
+}
+
+fn http_reply(mut r: impl Read) -> io::Result<()> {
+    let mut reply = HttpReply::default();
+    loop {
+        let mut byte = [0];
+        r.read_exact(&mut byte)?;
+        if reply.push(byte[0])? {
+            return Ok(());
+        }
+    }
 }
 
 pub fn dial(server: SocketAddr) -> io::Result<TcpStream> {
@@ -154,25 +229,14 @@ pub fn establish_with(
     dest: SocketAddr,
     auth: Option<&socks::Credentials>,
 ) -> io::Result<Vec<u8>> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use zeroize::Zeroizing;
     let start = Instant::now();
-    if mode == Mode::Socks5 {
-        socks::negotiate(stream, auth)?;
-    }
-    if let (Mode::Http, Some(c)) = (mode, auth) {
-        c.validate(true)?;
-        let plain = Zeroizing::new(format!("{}:{}", c.username, c.password));
-        let encoded = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
-        let mut req = Zeroizing::new(mode.request(dest));
-        let end = req.len() - 2;
-        req.truncate(end);
-        req.extend_from_slice(b"Proxy-Authorization: Basic ");
-        req.extend_from_slice(encoded.as_bytes());
-        req.extend_from_slice(b"\r\n\r\n");
-        stream.write_all(&req)?;
-    } else {
-        stream.write_all(&mode.request(dest))?;
+    match mode {
+        Mode::Https => return Err(invalid("HTTPS requires a TLS connection")),
+        Mode::Socks5 => {
+            socks::negotiate(stream, auth)?;
+            stream.write_all(&mode.request(dest))?;
+        }
+        Mode::Http => stream.write_all(&http_request(dest, auth)?)?,
     }
     // BufReader can fetch the first payload together with the reply.
     // Feed the unread suffix into the app socket before polling the stream.
@@ -183,12 +247,33 @@ pub fn establish_with(
     match mode {
         Mode::Socks5 => socks_reply(&mut handshake)?,
         Mode::Http => http_reply(&mut handshake)?,
+        Mode::Https => unreachable!(),
     }
     let buffered = handshake.reader.buffer().to_vec();
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     stream.set_nonblocking(true)?;
     Ok(buffered)
+}
+
+fn http_request(
+    dest: SocketAddr,
+    auth: Option<&socks::Credentials>,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut req = Zeroizing::new(Mode::Http.request(dest));
+    if let Some(c) = auth {
+        c.validate(true)?;
+        let plain = Zeroizing::new(format!("{}:{}", c.username, c.password));
+        let encoded = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
+        let end = req.len() - 2;
+        req.truncate(end);
+        req.reserve(encoded.len() + 32);
+        req.extend_from_slice(b"Proxy-Authorization: Basic ");
+        req.extend_from_slice(encoded.as_bytes());
+        req.extend_from_slice(b"\r\n\r\n");
+    }
+    Ok(req)
 }
 
 #[cfg(test)]

@@ -115,6 +115,16 @@ mod tests {
         let old = Registration::parse(root, &legacy).unwrap();
         assert_eq!(old.compare(), Ordering::Less);
         let current = Registration::current(root, &old.owner);
+        let previous = format!(
+            "\"{}\" --service-v1 {SID}",
+            root.join("v0.2.2-ipc14").join(IMAGE).display()
+        );
+        let upgrade = Registration::parse(root, &previous).unwrap();
+        assert_eq!(upgrade.compare(), Ordering::Less);
+        assert_eq!(
+            Registration::current(root, &upgrade.owner).command(),
+            current.command()
+        );
         let actual = Registration::parse(root, &current.command()).unwrap();
         assert_eq!(actual.compare(), Ordering::Equal);
         assert_eq!(actual.owner, SID);

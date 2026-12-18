@@ -9,7 +9,7 @@ use crate::{
         user_process,
     },
     filter::AppRule,
-    tunnel::Mode,
+    tunnel::{Mode, Resolved},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -17,7 +17,6 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
-    net::SocketAddr,
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
@@ -52,7 +51,7 @@ const MAX_REPLY: usize = 2 * MAX_REQUEST;
 const TOO_LARGE: &str = "Слишком большой список приложений";
 #[derive(Serialize, Deserialize)]
 pub enum Command {
-    Start(Mode, SocketAddr, Vec<AppRule>, Option<vault::Locked>),
+    Start(Mode, Resolved, Vec<AppRule>, Option<vault::Locked>),
     Update(Vec<AppRule>),
     Poll,
     Stop,
@@ -202,6 +201,26 @@ fn launch() -> io::Result<File> {
     }
 }
 
+fn start_rules(command: Command, client: Option<&Arc<Client>>) -> io::Result<Arc<Rules>> {
+    let Command::Start(mode, server, paths, locked) = command else {
+        return Err(io::Error::other("Expected start"));
+    };
+    let build = || {
+        let auth = locked
+            .map(|a| match mode {
+                Mode::Https => a.open(mode, server.endpoint()?),
+                _ => a.open(mode, server.address),
+            })
+            .transpose()?;
+        Rules::resolved(paths, mode, server, auth)
+    };
+    if let Some(c) = client {
+        c.as_user(build)?.for_client(c.clone())
+    } else {
+        build()
+    }
+}
+
 fn run_worker(
     pipe: &mut File,
     scope: Option<TestScope<'_>>,
@@ -213,18 +232,7 @@ fn run_worker(
         }
         receive(pipe, MAX_REQUEST)
     };
-    let Command::Start(mode, server, paths, locked) = next(pipe)? else {
-        return Err(io::Error::other("Expected start"));
-    };
-    let build = || {
-        let auth = locked.map(|a| a.open(mode, server)).transpose()?;
-        Rules::with_auth(paths, mode, server, auth)
-    };
-    let rules = if let Some(c) = &client {
-        c.as_user(build)?.for_client(c.clone())?
-    } else {
-        build()?
-    };
+    let rules = start_rules(next(pipe)?, client.as_ref())?;
     let relay = Relay::start(rules, scope)?;
     send(pipe, &Event::Applied(relay.snapshot()?))?;
     loop {
@@ -381,7 +389,7 @@ mod tests {
         let mut rule = AppRule::from(PathBuf::from("a.exe"));
         rule.filter.addresses.push("10.0.0.0/8".parse().unwrap());
         for command in [
-            Command::Start(Mode::Socks5, server, vec![rule.clone()], None),
+            Command::Start(Mode::Socks5, server.into(), vec![rule.clone()], None),
             Command::Update(vec![rule.clone()]),
         ] {
             let mut wire = Vec::new();

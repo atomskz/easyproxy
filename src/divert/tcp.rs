@@ -129,6 +129,27 @@ struct Context {
     stop: AtomicBool,
     audit: Option<Audit>,
 }
+trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
+type Connected = (Box<dyn Transport>, Vec<u8>, Option<Listener>);
+
+// Dropping the future releases both the socket and the in-flight handshake.
+async fn while_active<T>(
+    work: impl Future<Output = io::Result<T>>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<T>> {
+    tokio::pin!(work);
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        tokio::select! {
+            result = &mut work => return result.map(Some),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 impl Context {
     fn witness(&self, socket: SocketAddr, flow: Flow) -> io::Result<Option<Listener>> {
         let Some(audit) = self.audit.clone() else {
@@ -156,7 +177,10 @@ impl Context {
         .map(Some)
     }
 
-    fn connect(&self, flow: Flow) -> io::Result<(std::net::TcpStream, Vec<u8>, Option<Listener>)> {
+    fn connect_plain(
+        &self,
+        flow: Flow,
+    ) -> io::Result<(std::net::TcpStream, Vec<u8>, Option<Listener>)> {
         identity::check_target(&self.rules)?;
         let mut socket = tunnel::dial(self.rules.server).map_err(|e| Cause::ProxyDial.tag(e))?;
         let witness = self.witness(socket.local_addr()?, flow)?;
@@ -166,22 +190,75 @@ impl Context {
             flow.remote,
             self.rules.auth.as_ref(),
         )
-        .inspect_err(|e| {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
-            ) {
-                self.stats.refused.fetch_add(1, Relaxed);
-            }
-        })
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::ConnectionRefused {
-                Cause::Refused.tag(e)
-            } else {
-                Cause::handshake(e)
-            }
-        })?;
+        .map_err(|e| self.setup_error(e))?;
         Ok((socket, prefix, witness))
+    }
+
+    async fn connect_https(&self, flow: Flow, tls: &tunnel::tls::Proxy) -> io::Result<Connected> {
+        if self.rules.local_proxy {
+            let rules = self.rules.clone();
+            tokio::task::spawn_blocking(move || identity::check_target(&rules))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        let socket = tokio::time::timeout(
+            tunnel::TIMEOUT,
+            tokio::net::TcpStream::connect(self.rules.server),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+        .and_then(|result| result)
+        .map_err(|e| Cause::ProxyDial.tag(e))?;
+        socket.set_nodelay(true)?;
+        let witness = self.witness(socket.local_addr()?, flow)?;
+        let stream = tls
+            .establish(socket, flow.remote, self.rules.auth.as_ref())
+            .await
+            .map_err(|e| self.setup_error(e))?;
+        Ok((Box::new(stream), vec![], witness))
+    }
+
+    fn setup_error(&self, e: io::Error) -> io::Error {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
+        ) {
+            self.stats.refused.fetch_add(1, Relaxed);
+        }
+        if e.kind() == io::ErrorKind::ConnectionRefused {
+            Cause::Refused.tag(e)
+        } else {
+            Cause::handshake(e)
+        }
+    }
+
+    async fn open(
+        self: &Arc<Self>,
+        flow: Flow,
+        grant: &Arc<route::Grant>,
+        rx: &Receiver,
+    ) -> io::Result<Option<Connected>> {
+        if let Some(tls) = &self.rules.tls {
+            return while_active(self.connect_https(flow, tls), || {
+                self.stop.load(Relaxed) || !grant.valid() || rx.is_closed()
+            })
+            .await;
+        }
+        let ctx = self.clone();
+        let permit = grant.clone();
+        let Some((socket, prefix, witness)) = tokio::task::spawn_blocking(move || {
+            if ctx.stop.load(Relaxed) || !permit.valid() {
+                return Ok(None);
+            }
+            ctx.connect_plain(flow).map(Some)
+        })
+        .await
+        .map_err(io::Error::other)??
+        else {
+            return Ok(None);
+        };
+        let socket = tokio::net::TcpStream::from_std(socket)?;
+        Ok(Some((Box::new(socket), prefix, witness)))
     }
 
     async fn session(
@@ -198,17 +275,7 @@ impl Context {
             ..Default::default()
         };
         let mut deliver = |reply: &[u8]| self.handle.forward(&inbound, reply);
-        let ctx = self.clone();
-        let permit = grant.clone();
-        let connected = tokio::task::spawn_blocking(move || {
-            if ctx.stop.load(Relaxed) || !permit.valid() {
-                return Ok(None);
-            }
-            ctx.connect(flow).map(Some)
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result);
+        let connected = self.open(flow, &grant, &rx).await;
         let (socket, prefix, _witness) = match connected {
             Ok(Some(c)) if !self.stop.load(Relaxed) && grant.valid() => c,
             Ok(_) => return stack::Stack::reject(flow, first, &mut deliver),
@@ -232,6 +299,36 @@ impl Context {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelling_a_stalled_https_handshake_releases_the_socket() -> io::Result<()> {
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    let (tls, _) = tunnel::tls::tests::pair();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socket = TcpStream::connect(listener.local_addr()?).await?;
+    let (mut peer, _) = listener.accept().await?;
+    let stop = AtomicBool::new(false);
+    let setup = while_active(
+        tls.establish(socket, "192.0.2.1:443".parse().unwrap(), None),
+        || stop.load(Relaxed),
+    );
+    let observe = async {
+        assert_eq!(peer.read_u8().await?, 0x16);
+        stop.store(true, Relaxed);
+        peer.read_to_end(&mut vec![]).await
+    };
+    let (result, _) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(setup, observe)
+    })
+    .await??;
+    assert!(result.is_none());
+    Ok(())
 }
 
 struct Entry {
@@ -482,10 +579,10 @@ impl Relay {
     pub fn start(
         target: PathBuf,
         mode: Mode,
-        server: SocketAddr,
+        server: impl Into<tunnel::Resolved>,
         test: Option<(&[u16], SocketAddr, Audit)>,
     ) -> io::Result<Self> {
-        let rules = Rules::new(vec![target], mode, server)?;
+        let rules = Rules::from_server(vec![target], mode, server.into())?;
         let relay = Self::prepare(rules.clone(), test)?;
         rules.activate();
         Ok(relay)
@@ -495,6 +592,11 @@ impl Relay {
         test: Option<(&[u16], SocketAddr, Audit)>,
     ) -> io::Result<Self> {
         identity::check_target(&rules)?;
+        if let Some(tls) = &rules.tls {
+            let stream =
+                tunnel::dial(rules.server).map_err(|_| io::Error::other("Proxy unavailable."))?;
+            tls.probe(stream, None)?;
+        }
         if !rules.local_proxy && rules.mode == Mode::Http {
             // Fail before intercepting traffic if the remote TCP proxy is offline.
             drop(tunnel::dial(rules.server)?);

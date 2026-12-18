@@ -13,10 +13,12 @@ use std::{
     collections::{VecDeque, hash_map::RandomState},
     hash::BuildHasher,
     io::{self, ErrorKind},
-    net::{Shutdown, TcpStream},
+    pin::Pin,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
+    task::Poll,
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[derive(Default)]
 struct Link {
@@ -132,14 +134,14 @@ impl Stack {
 
     pub async fn relay(
         &mut self,
-        stream: TcpStream,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
         prefix: Vec<u8>,
         mut rx: Receiver,
         stop: &AtomicBool,
         grant: &crate::divert::route::Grant,
         deliver: &mut impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let stream = tokio::net::TcpStream::from_std(stream)?;
+        let mut dirty = false;
         let dest = self.flow.remote;
         self.socket().listen(dest).map_err(io::Error::other)?;
         let mut early = prefix.as_slice();
@@ -153,7 +155,7 @@ impl Stack {
             }
             self.poll(deliver)?;
             let tcp = self.socket();
-            if tcp.state() == State::Closed || (tcp.state() == State::TimeWait && !tcp.can_recv()) {
+            if tcp.state() == State::Closed || (tcp.state() == State::TimeWait && half_closed) {
                 return Ok(());
             }
             if stop.load(Relaxed) || !grant.valid() {
@@ -170,75 +172,6 @@ impl Stack {
                 };
                 return Err(cause.tag(io::Error::new(ErrorKind::TimedOut, "TCP relay idle")));
             }
-            let mut progress = false;
-            if tcp.can_recv() {
-                let sent = tcp
-                    .recv(|data| {
-                        let result = stream.try_write(data);
-                        (result.as_ref().copied().unwrap_or(0), result)
-                    })
-                    .map_err(io::Error::other)?;
-                match sent {
-                    Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
-                    Ok(n) => {
-                        grant.sent(n);
-                        progress = true;
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            if !half_closed
-                && !tcp.may_recv()
-                && matches!(
-                    tcp.state(),
-                    State::CloseWait | State::LastAck | State::Closing
-                )
-            {
-                socket2::SockRef::from(&stream).shutdown(Shutdown::Write)?;
-                half_closed = true;
-            }
-            if tcp.can_send() {
-                if !early.is_empty() {
-                    let n = tcp.send_slice(early).map_err(io::Error::other)?;
-                    grant.received(n);
-                    early = &early[n..];
-                    progress = true;
-                } else {
-                    let got = tcp
-                        .send(|space| {
-                            let result = stream.try_read(space);
-                            (result.as_ref().copied().unwrap_or(0), result)
-                        })
-                        .map_err(io::Error::other)?;
-                    match got {
-                        Ok(0) => {
-                            tcp.close();
-                            progress = true;
-                        }
-                        Ok(n) => {
-                            grant.received(n);
-                            progress = true;
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if progress {
-                last = Instant::now();
-                turns += 1;
-                if turns == 8 {
-                    tokio::task::yield_now().await;
-                    turns = 0;
-                }
-                continue;
-            }
-            turns = 0;
-            // Only request readiness in a direction that has room to advance.
-            // smoltcp still needs retransmission timers while the app is silent.
-            let read = tcp.can_send();
-            let write = tcp.can_recv();
             let now = Tick::from_millis(self.start.elapsed().as_millis() as i64);
             let check = Duration::from_millis(100);
             let delay = self
@@ -247,15 +180,101 @@ impl Stack {
                 .map(Duration::from)
                 .unwrap_or(check)
                 .min(check);
+            // Poll the transport itself: rustls can have plaintext ready even
+            // when the underlying TCP socket has no new readiness event.
+            let tcp = self.socket();
+            let transfer = std::future::poll_fn(|cx| {
+                let mut progress = false;
+                if !dirty && tcp.can_recv() {
+                    let sent = tcp
+                        .recv(|data| {
+                            let result = Pin::new(&mut stream).poll_write(cx, data);
+                            let n = match &result {
+                                Poll::Ready(Ok(n)) => *n,
+                                _ => 0,
+                            };
+                            (n, result)
+                        })
+                        .map_err(io::Error::other)?;
+                    if let Poll::Ready(n) = sent {
+                        let n = n?;
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero)));
+                        }
+                        grant.sent(n);
+                        dirty = true;
+                        progress = true;
+                    }
+                }
+                // A TLS write can accept plaintext while ciphertext is still
+                // pending. Keep reading in the reverse direction during a stall.
+                if dirty && let Poll::Ready(result) = Pin::new(&mut stream).poll_flush(cx) {
+                    result?;
+                    dirty = false;
+                    progress = true;
+                }
+                if !dirty
+                    && !half_closed
+                    && !tcp.may_recv()
+                    && matches!(
+                        tcp.state(),
+                        State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+                    )
+                    && let Poll::Ready(result) = Pin::new(&mut stream).poll_shutdown(cx)
+                {
+                    result?;
+                    half_closed = true;
+                    progress = true;
+                }
+                if tcp.can_send() {
+                    if !early.is_empty() {
+                        let n = tcp.send_slice(early).map_err(io::Error::other)?;
+                        grant.received(n);
+                        early = &early[n..];
+                        progress = true;
+                    } else {
+                        let got = tcp
+                            .send(|space| {
+                                let mut buf = ReadBuf::new(space);
+                                let result = Pin::new(&mut stream).poll_read(cx, &mut buf);
+                                let n = buf.filled().len();
+                                (n, result.map_ok(|_| n))
+                            })
+                            .map_err(io::Error::other)?;
+                        if let Poll::Ready(n) = got {
+                            match n? {
+                                0 => tcp.close(),
+                                n => grant.received(n),
+                            }
+                            progress = true;
+                        }
+                    }
+                }
+                if progress {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            });
             tokio::select! {
+                biased;
+                result = transfer => {
+                    result?;
+                    last = Instant::now();
+                    turns += 1;
+                    if turns == 8 {
+                        tokio::task::yield_now().await;
+                        turns = 0;
+                    }
+                    continue;
+                },
                 packet = rx.recv() => match packet {
                     Some(p) => self.link.pending.push_back(p.data),
                     None => return self.abort(deliver),
                 },
-                result = stream.readable(), if read => result?,
-                result = stream.writable(), if write => result?,
                 _ = tokio::time::sleep(delay) => {}
             }
+            turns = 0;
         }
     }
 }

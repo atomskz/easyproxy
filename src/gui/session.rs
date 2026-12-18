@@ -110,7 +110,16 @@ impl Window {
         self.state = State::Idle;
         let paths = Item::enabled_rules(&self.config.apps);
         let mode = self.config.mode;
-        let login = match self.config.session_login(server) {
+        let server = match self.config.server().and_then(|endpoint| {
+            easyproxy::tunnel::Resolved::new(&endpoint, server).map_err(|e| e.to_string())
+        }) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.report_failure(LogEvent::InvalidProxy, error);
+                return;
+            }
+        };
+        let login = match self.config.session_login(server.address) {
             Ok(login) => login,
             Err(error) => {
                 self.report_failure(LogEvent::LoginFailed, error);

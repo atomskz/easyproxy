@@ -30,9 +30,14 @@ pub enum Cause {
     OwnerMismatch,
     SocketChanged,
     LookupTimeout,
+    TlsUntrusted,
+    TlsValidity,
+    TlsName,
+    TlsTimeout,
+    TlsHandshake,
 }
 
-const COUNT: usize = Cause::LookupTimeout as usize + 1;
+const COUNT: usize = Cause::TlsHandshake as usize + 1;
 
 impl Cause {
     pub const TCP: &[Self] = &[
@@ -41,6 +46,11 @@ impl Cause {
         Self::Authentication,
         Self::HandshakeTimeout,
         Self::Handshake,
+        Self::TlsUntrusted,
+        Self::TlsValidity,
+        Self::TlsName,
+        Self::TlsTimeout,
+        Self::TlsHandshake,
         Self::OpeningTimeout,
         Self::Idle,
         Self::Reset,
@@ -93,7 +103,18 @@ impl Cause {
     }
 
     pub(super) fn handshake(source: io::Error) -> io::Error {
+        use crate::tunnel::tls::Failure;
         use io::ErrorKind::*;
+        if let Some(failure) = source.get_ref().and_then(|e| e.downcast_ref::<Failure>()) {
+            return match failure {
+                Failure::Untrusted => Self::TlsUntrusted,
+                Failure::Validity => Self::TlsValidity,
+                Failure::Name => Self::TlsName,
+                Failure::Timeout => Self::TlsTimeout,
+                Failure::Handshake => Self::TlsHandshake,
+            }
+            .tag(source);
+        }
         match source.kind() {
             TimedOut | WouldBlock => Self::HandshakeTimeout,
             PermissionDenied => Self::Authentication,
@@ -195,6 +216,26 @@ mod tests {
         assert_eq!(sample.sum(Cause::TCP), 5);
         assert_eq!(sample.sum(Cause::TCP_OWNERS), 0);
         assert!(!serde_json::to_string(&sample).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn tls_causes_are_aggregated_without_details() {
+        use crate::tunnel::tls::Failure;
+        let counters = Counters::default();
+        for (error, expected) in [
+            (Failure::Name, Cause::TlsName),
+            (Failure::Untrusted, Cause::TlsUntrusted),
+            (Failure::Validity, Cause::TlsValidity),
+            (Failure::Timeout, Cause::TlsTimeout),
+            (Failure::Handshake, Cause::TlsHandshake),
+        ] {
+            let tagged = Cause::handshake(io::Error::other(error));
+            let cause = Cause::classify(&tagged);
+            assert_eq!(cause, expected);
+            counters.record(cause);
+        }
+        assert_eq!(counters.snapshot().sum(Cause::TCP), 5);
+        assert_eq!(counters.snapshot().sum(Cause::UDP), 0);
     }
 
     #[test]

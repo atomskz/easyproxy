@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-18
+
+### Upgrade from 0.2.2
+
+- Stop routing, choose **Exit** from the tray menu and extract the complete ZIP into a new folder. Existing application rules, filters, ports and saved logins carry over.
+- Update the optional Windows service from **Settings** before routing. IPC 15 carries the proxy hostname and TLS diagnostic counters. A 0.2.2 service requires an update.
+
+### Added
+
+- Select **HTTPS** in the desktop app or use `route https --proxy proxy.example.com:443`. easyproxy sends HTTP/1.1 CONNECT over TLS 1.2 or TLS 1.3 and keeps the proxy connection encrypted throughout the tunnel.
+- Verify the proxy certificate against Windows trust roots and the configured hostname or IP before sending optional Basic credentials. The app reports certificate, handshake and timeout failures without falling back to HTTP.
+- Save a separate HTTPS port and login. The default HTTPS port is 443. HTTP and HTTPS block UDP for proxied destinations and preserve direct exceptions.
+
+### Changed
+
+- The shared TCP relay handles both plain and encrypted streams. Traffic counters continue to measure application payload. Routing filters, owner checks, limits and idle timeouts are unchanged.
+
+### Tests
+
+- Added local TLS proxy tests with temporary certificates, concurrent transfers, authentication failures, connection shutdown, payload accounting and profile migration. The optional WinDivert load test now covers HTTPS.
+
 ## [0.2.2] - 2026-12-18
 
 ### Upgrade from 0.2.1
@@ -157,6 +178,7 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.2.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.2
 [0.2.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.1
 [0.2.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.0
 [0.1.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.2

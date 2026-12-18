@@ -9,9 +9,9 @@ const USAGE: &str = "Usage: easyproxy gui\n       easyproxy udp|udp-shared|udp-r
        easyproxy split-test [host:port]
        easyproxy tcp-test
        easyproxy route-test [--filters]
-       easyproxy route <socks5|http> [--proxy host:port] [--seconds 60] [--apps file] [exe-path-or-name ...]
+       easyproxy route <socks5|http|https> [--proxy host:port] [--seconds 60] [--apps file] [exe-path-or-name ...]
        easyproxy route-udp <full-exe-path> [seconds] [host:port]
-       easyproxy route-tcp <full-exe-path> <socks5|http> [seconds] [host:port]";
+       easyproxy route-tcp <full-exe-path> <socks5|http|https> [seconds] [host:port]";
 
 #[cfg(windows)]
 fn bench_command(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -110,6 +110,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Some(match args.get(2).map(String::as_str) {
                     Some("socks5") => tunnel::Mode::Socks5,
                     Some("http") => tunnel::Mode::Http,
+                    Some("https") => tunnel::Mode::Https,
                     _ => return Err(USAGE.into()),
                 })
             } else {
@@ -123,12 +124,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !(1..=3600).contains(&seconds) {
                 return Err("Duration must be 1..=3600 seconds".into());
             }
-            let server = mode
+            let proxy = mode
                 .unwrap_or(tunnel::Mode::Socks5)
                 .resolve_server(args.get(pos + 1).map(String::as_str))?;
+            let server = proxy.address;
             if let Some(mode) = mode {
                 let relay =
-                    divert::tcp::Relay::start(std::path::absolute(path)?, mode, server, None)?;
+                    divert::tcp::Relay::start(std::path::absolute(path)?, mode, proxy, None)?;
                 println!(
                     "TCP relay active for {} via {mode:?} {server} for {seconds}s",
                     args[1]

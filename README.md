@@ -24,9 +24,9 @@
 
 ## Quick start
 
-easyproxy is a Rust desktop app for **Windows 11 x64**. It routes selected apps through an existing **SOCKS5** or **HTTP CONNECT** server without changing each app's network settings. The server can run on your PC, on your LAN or on the internet.
+easyproxy is a Rust desktop app for **Windows 11 x64**. It routes selected apps through an existing **SOCKS5**, **HTTP** or **HTTPS** proxy without changing each app's network settings. The server can run on your PC, on your LAN or on the internet.
 
-This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP CONNECT](#proxy-settings).
+This example uses SOCKS5 for Discord voice calls. For TCP-only apps, you can also use [HTTP or HTTPS CONNECT](#proxy-settings).
 
 1. Open the [latest release](https://github.com/atomskz/easyproxy/releases/latest) and download the Windows x64 ZIP under **Assets**. Extract the entire archive, keeping `bin` and `vendor` together. WinDivert is included.
 2. Open `bin\easyproxy-gui.exe`. To switch between English and Russian, click the gear in the top right and choose a language in the first row.
@@ -47,21 +47,31 @@ Stop routing before changing the server. Enter the host and port separately, or 
 | By DNS name | `proxy.example.com` | `1080` |
 | By IPv6 address | `2001:db8::5` | `1080` |
 
-Windows resolves the proxy hostname when you check the server or start routing. easyproxy uses one IP for the entire routing session. Stop and start routing to pick up DNS changes. Both proxy types share the address and remember their ports separately.
+Windows resolves the proxy hostname when you check the server or start routing. easyproxy uses one IP for the entire routing session. Stop and start routing to pick up DNS changes. The three proxy types share the address and remember their ports separately.
 
 | Type | Default address and port | TCP | UDP |
 | --- | --- | --- | --- |
 | **SOCKS5** | `127.0.0.1:10808` | Routed | Routed via `UDP ASSOCIATE` |
 | **HTTP** (CONNECT) | `127.0.0.1:10809` | Routed | Blocked for destinations routed through the proxy |
+| **HTTPS** (CONNECT over TLS) | `127.0.0.1:443` | Routed over TLS to the proxy | Blocked for destinations routed through the proxy |
 
-SOCKS5 mode requires a server that supports `UDP ASSOCIATE` and a reachable UDP relay. Use it for voice calls and games. HTTP mode blocks UDP for proxied destinations, which can interrupt calls and QUIC connections. Addresses set to go directly keep both TCP and UDP.
+SOCKS5 mode requires a server that supports `UDP ASSOCIATE` and a reachable UDP relay. Use it for voice calls and games. HTTP and HTTPS block UDP for proxied destinations, which can interrupt calls and QUIC connections. Addresses set to go directly keep both TCP and UDP.
+
+Choose **HTTPS** if your proxy accepts HTTP/1.1 CONNECT over TLS. Enter the DNS name on its certificate, such as `proxy.example.com`, and the TLS listener port (usually `443`). A plain HTTP proxy on port 443 still requires **HTTP**. Both modes can carry an application's own HTTPS connections.
+
+- easyproxy uses rustls with TLS 1.2 or 1.3. It reads trusted roots from Windows at startup of the routing session and for each **Check**. The proxy must send its intermediate certificates. The chain, validity period and configured hostname or IP must pass verification.
+- For a hostname, easyproxy sends the original DNS name as SNI even after Windows selects an IP. A literal IPv4 or IPv6 address must match an IP entry in the certificate's subject alternative names.
+- Routing starts with a TLS handshake to the proxy. Each new tunnel verifies TLS before sending CONNECT or optional Basic credentials. The connection stays encrypted through the last payload byte. TLS failures never trigger a retry over HTTP.
+- The proxy can see the destination and any unencrypted application data. easyproxy leaves the application's own TLS session intact and installs no certificates. Traffic totals exclude the proxy handshake and TLS framing.
+
+If **Check** reports a certificate problem, verify the address, Windows clock and proxy certificate chain. A TLS timeout or handshake failure can indicate a wrong port. HTTP 407 means the proxy requires valid authentication. Other CONNECT refusals can reflect destination restrictions.
 
 **Check** asks a loopback proxy to connect to a temporary listener on this PC. For any other address it asks the proxy to connect to `1.1.1.1:443` without sending application data. A proxy policy may block that destination. Only **Check** requests this test connection. For SOCKS5 it also checks whether the server accepts `UDP ASSOCIATE`. Test a call or game to confirm that UDP packets can travel both ways.
 
 **Login** saves credentials encrypted by Windows for your user profile. They apply only to the same proxy type, host and port. Switching from a hostname to its IP address uses a separate login.
 
 > [!WARNING]
-> easyproxy connects to the proxy without TLS. [SOCKS5 username and password](https://www.rfc-editor.org/rfc/rfc1929.html#section-3) and [HTTP Basic](https://www.rfc-editor.org/rfc/rfc7617.html#section-4) credentials can be read in transit. Use a protected network or an encrypted tunnel for a remote proxy.
+> **SOCKS5** and **HTTP** connect to the proxy without TLS. [SOCKS5 username and password](https://www.rfc-editor.org/rfc/rfc1929.html#section-3) and [HTTP Basic](https://www.rfc-editor.org/rfc/rfc7617.html#section-4) credentials can be read in transit. Use a protected network or an encrypted tunnel for a remote proxy.
 
 ## Manage applications
 
@@ -118,7 +128,7 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 ## Daily use
 
 - **Monitor traffic** per app or use **Session traffic** for combined speeds and totals. The session total includes removed and disabled apps. The app keeps individual counters for up to 128 recently disabled or removed apps within a 64 KiB path budget. Starting a new session resets all counters.
-- **Open Details** to see how many proxied TCP connections and UDP sessions are active across all selected apps. Counts start after the proxy accepts a connection or session. Pending handshakes and direct traffic are excluded. HTTP CONNECT always shows zero active UDP sessions.
+- **Open Details** to see how many proxied TCP connections and UDP sessions are active across all selected apps. Counts start after the proxy accepts a connection or session. Pending handshakes and direct traffic are excluded. HTTP and HTTPS always show zero active UDP sessions.
 - **Use Details → Event log** to review proxy checks, routing starts and stops, rule changes, service actions and network problems. **Copy** puts the entire log on the clipboard in the current interface language. **Clear** removes the entries and leaves routing and traffic counters unchanged.
 - **Close the window** to keep easyproxy running in the system tray. Click the icon to reopen it. Right-click to start or stop routing, or choose **Exit** to quit.
 - **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
@@ -134,7 +144,7 @@ Open **Details → Statistics** to see how many TCP tunnels and UDP associations
 - **Copy report** copies aggregate totals and changes for the last 48 observed session hours in the current interface language. The first hour starts with routing. The last hour can be partial. The report omits application names, process IDs, addresses, paths, credentials and packet contents.
 - Copy the report before the next session or before exiting. Clearing the log leaves the report intact. No report is saved automatically.
 
-Version 0.2.2 uses IPC 14. If you use the optional Windows service, update it from **Settings** before starting routing.
+Version 0.3.0 uses IPC 15 to carry the proxy hostname and TLS error categories. The 0.2.2 service uses IPC 14. If you use the optional Windows service, update it from **Settings** before starting routing.
 
 ### UDP socket ownership
 
@@ -161,6 +171,8 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 2. Open `bin\easyproxy-gui.exe` once from the new location. If **Launch at Windows sign-in** is enabled, easyproxy updates the saved path automatically. This also applies when you move the folder without changing versions.
 3. If **Settings → Windows service** shows **Update required**, click **Update** and approve one administrator prompt. Wait for **Running**, then turn routing back on.
 
+Version 0.3.0 reads 0.2.2 profiles, including the selected type, both ports, filters and saved logins. Select **HTTPS** to configure a separate port and login. Back up the profile before switching back to an older version that cannot read HTTPS settings.
+
 The update keeps the existing service owner and Windows startup type. easyproxy checks the new files before stopping the service and restores the previous version if the new one fails to start. An incompatible service prevents routing until you update it. Sign-in never triggers an administrator prompt. If the service is newer than the app, open the matching or newer desktop release.
 
 The desktop app saves settings in `%LOCALAPPDATA%\easyproxy\settings.json`. If it cannot read the file, it leaves it unchanged and reports the error. To start fresh, rename the file, launch easyproxy again and configure the proxy and apps. Profiles that stored only an IPv6 switch require a new configuration.
@@ -173,8 +185,11 @@ From an elevated PowerShell window, use `--proxy host:port` and put IPv6 address
 ```powershell
 .\bin\easyproxy.exe route socks5 --proxy proxy.example.com:1080 --seconds 60 Discord.exe
 .\bin\easyproxy.exe route http --proxy "[2001:db8::5]:3128" --seconds 60 chrome.exe
+.\bin\easyproxy.exe route https --proxy proxy.example.com:443 --seconds 60 chrome.exe
 .\bin\easyproxy.exe route socks5 --apps .\apps.txt
 ```
+
+In HTTPS mode, `--proxy proxy.example.com` uses port 443. Omitting `--proxy` selects `127.0.0.1:443`. Use `route` to enforce the UDP block. The separate `route-tcp` diagnostic command handles only TCP and leaves all UDP on its normal route.
 
 For `--apps`, enter one executable name or absolute path per line. See [apps.example.txt](apps.example.txt). The desktop app never imports this file automatically. Run `easyproxy.exe --help` for all commands.
 
@@ -183,7 +198,7 @@ For `--apps`, enter one executable name or absolute path per line. See [apps.exa
 <details>
 <summary><strong>Build from source</strong></summary>
 
-Install the Rust MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++**. From the repository root, run these commands in PowerShell.
+Install the Rust MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++** and CMake for the AWS-LC cryptography library. From the repository root, run these commands in PowerShell.
 
 ```powershell
 .\scripts\prepare.ps1
@@ -193,6 +208,13 @@ cargo build --release --locked --bins
 
 The preparation script downloads and verifies WinDivert. The build produces the desktop app and the `easyproxy.exe` command-line utility.
 
+The portable ZIP uses the static MSVC runtime. To reproduce the binaries, run the following in a fresh PowerShell session and use the executables from `target\x86_64-pc-windows-msvc\release`. Place them in `bin` beside the prepared `vendor` directory and include the license notices.
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --target x86_64-pc-windows-msvc --release --locked --bins
+```
+
 Run the standard checks from the repository root.
 
 ```powershell
@@ -201,7 +223,11 @@ cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --locked
 ```
 
-For the optional Windows load test, run `.\scripts\load-test.ps1` from PowerShell and approve the administrator prompt. The script builds a separate client and a loopback echo proxy. WinDivert intercepts the client's synthetic traffic to a test address. A second filter counts and drops packets that bypass the relay. The test checks SOCKS5 and HTTP CONNECT, validates replies and byte counts, then verifies that slots can be reused after overload. It compares active counts with the client's open connections and sessions and checks that both return to zero when the client exits. It prints the report path under `target\release\deps`.
+The standard tests run a local TLS proxy with a temporary CA and keys held in memory. They cover TLS versions, DNS and IP identities, denied requests, expired and untrusted certificates, timeouts, concurrent transfers, half-close and payload accounting. The temporary CA is trusted only by the test client.
+
+With the matching Windows service installed and idle, run `cargo test --release --locked --test gui-session -- --https-service` from a non-elevated shell. The service must send the configured SNI to a loopback listener and reject its temporary certificate before routing starts.
+
+For the optional Windows load test, run `.\scripts\load-test.ps1` from PowerShell and approve the administrator prompt. The script builds a separate client and a loopback echo proxy. WinDivert intercepts the client's synthetic traffic to a test address. A second filter counts and drops packets that bypass the relay. The test checks SOCKS5, HTTP and HTTPS, verifies UDP blocking in HTTPS mode, validates replies and byte counts, then checks that slots can be reused after overload. It compares active counts with the client's open connections and sessions and checks that both return to zero when the client exits. It prints the report path under `target\release\deps`.
 
 The report includes round-trip latency at the 95th percentile in microseconds (TCP/UDP), elapsed time, thread count, private memory and CPU time. Process measurements include the test proxy and relay, and exclude the separate client. These local measurements do not predict latency through an internet proxy.
 

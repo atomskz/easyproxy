@@ -84,8 +84,8 @@ impl Window {
             14.,
         );
         let check_tip = tr(
-            "Проверка CONNECT через прокси. Для 127.0.0.1 и ::1 цель локальная, для других адресов — 1.1.1.1:443. Для SOCKS5 также проверяется UDP ASSOCIATE.",
-            "Test CONNECT through the proxy. The target is local for loopback proxies and 1.1.1.1:443 otherwise. SOCKS5 also tests UDP ASSOCIATE.",
+            "Проверка CONNECT через прокси. Для 127.0.0.1 и ::1 цель локальная, для других адресов — 1.1.1.1:443. HTTPS проверяет сертификат прокси, SOCKS5 — также UDP ASSOCIATE.",
+            "Test CONNECT through the proxy. The target is local for loopback proxies and 1.1.1.1:443 otherwise. HTTPS checks the proxy certificate. SOCKS5 also tests UDP ASSOCIATE.",
         );
         if b.on_hover_text(check_tip).clicked() && enabled {
             self.check();
@@ -94,8 +94,14 @@ impl Window {
 
     fn proxy_fields(&mut self, ui: &mut Ui, w: f32, p: Colors, enabled: bool) {
         let tr = translator(self.config.prefs.english);
-        let segment = 78.;
-        let host_x = 37. + 2. * segment + 18.;
+        let modes = [
+            (Mode::Socks5, "SOCKS5"),
+            (Mode::Http, "HTTP"),
+            (Mode::Https, "HTTPS"),
+        ];
+        let segment = 59.;
+        let width = modes.len() as f32 * segment;
+        let host_x = 37. + width + 18.;
         let port_x = w - 112.;
         for (x, t) in [
             (38., tr("Тип", "Type")),
@@ -105,10 +111,13 @@ impl Window {
             text(ui, x, 136., t, 13., p.sub, false);
         }
         ui.painter()
-            .rect_filled(rect(37., 150., 2. * segment + 6., 38.), 9, p.bg);
-        let slide = ui.ctx().animate_bool_with_time(
+            .rect_filled(rect(37., 150., width + 6., 38.), 9, p.bg);
+        let slide = ui.ctx().animate_value_with_time(
             ui.id().with("protocol"),
-            self.config.mode == Mode::Http,
+            modes
+                .iter()
+                .position(|(mode, _)| *mode == self.config.mode)
+                .unwrap() as f32,
             0.17,
         );
         ui.painter().rect(
@@ -118,13 +127,16 @@ impl Window {
             (1., p.line),
             StrokeKind::Inside,
         );
-        for (i, (mode, label)) in [(Mode::Socks5, "SOCKS5"), (Mode::Http, "HTTP")]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, (mode, label)) in modes.into_iter().enumerate() {
             let r = rect(40. + i as f32 * segment, 153., segment, 32.);
             let active = self.config.mode == mode;
             let response = hit(ui, ("mode", i), r, enabled);
+            if mode == Mode::Https {
+                response.clone().on_hover_text(tr(
+                    "TLS шифрует соединение до прокси. Имя или IP должны совпадать с сертификатом. Только TCP.",
+                    "TLS encrypts the connection to the proxy. The hostname or IP must match its certificate. TCP only.",
+                ));
+            }
             middle(
                 ui,
                 r,
@@ -134,7 +146,7 @@ impl Window {
                 } else {
                     p.sub
                 },
-                14.,
+                13.,
             );
             if enabled && response.clicked() && !active {
                 self.config.select_mode(mode);
@@ -237,10 +249,10 @@ impl Window {
             return;
         };
         let mode = self.config.mode;
-        let kind = if mode == Mode::Http {
-            "HTTP Basic"
-        } else {
-            "SOCKS5"
+        let kind = match mode {
+            Mode::Http => "HTTP Basic",
+            Mode::Https => "HTTPS · Basic",
+            Mode::Socks5 => "SOCKS5",
         };
         ui.colored_label(p.sub, format!("{kind}  ·  {server}"));
         ui.label(tr("Логин", "Username"));
@@ -264,7 +276,15 @@ impl Window {
             self.dialog_error = None;
         }
         ui.colored_label(p.sub,tr("Windows шифрует сохранённые данные для вашего профиля. Они привязаны к типу прокси, адресу и порту.","Windows encrypts saved credentials for your profile. They apply only to this proxy type, host and port."));
-        if !matches!(&server, Endpoint::Ip(ip) if ip.ip().is_loopback()) {
+        if mode == Mode::Https {
+            ui.colored_label(
+                p.sub,
+                tr(
+                    "Данные передаются по TLS после проверки сертификата прокси.",
+                    "Credentials are sent over TLS after the proxy certificate is verified.",
+                ),
+            );
+        } else if !matches!(&server, Endpoint::Ip(ip) if ip.ip().is_loopback()) {
             ui.colored_label(p.warn, tr("Пароль передаётся прокси без шифрования. Используйте защищённую сеть или туннель.","The connection to the proxy does not encrypt your password. Use a protected network or tunnel."));
         }
         ui.separator();

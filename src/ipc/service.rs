@@ -33,8 +33,8 @@ pub use install::{install, remove, update};
 use registration::Registration;
 
 const NAME: *const u16 = w!("EasyProxyRouting");
-// Stable session snapshots carry aggregate error causes and idle timeouts.
-const PROTOCOL: u32 = 14;
+// Start preserves the proxy hostname and snapshots include TLS error causes.
+const PROTOCOL: u32 = 15;
 fn pipe_name() -> String {
     format!(r"\\.\pipe\easyproxy-routing-v{PROTOCOL}")
 }

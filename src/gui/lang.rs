@@ -33,6 +33,36 @@ pub fn message(text: &str, english: bool) -> String {
 
 const MESSAGES: &[(&str, &str)] = &[
     (
+        "Недоверенный сертификат прокси",
+        "Untrusted proxy certificate",
+    ),
+    (
+        "Сертификат прокси истёк или ещё не действует",
+        "Proxy certificate expired or not yet valid",
+    ),
+    (
+        "Имя или IP прокси не совпадает с сертификатом",
+        "Proxy certificate does not match the host",
+    ),
+    (
+        "Таймаут подключения к прокси по TLS",
+        "Proxy TLS handshake timed out",
+    ),
+    (
+        "Не удалось установить TLS-соединение с прокси",
+        "Proxy TLS handshake failed",
+    ),
+    (
+        "Нет доверенных корневых сертификатов Windows",
+        "No trusted Windows roots available",
+    ),
+    ("Прокси отклонил CONNECT", "HTTP CONNECT refused"),
+    ("Таймаут запроса CONNECT", "HTTP CONNECT timed out"),
+    (
+        "TLS и CONNECT приняты  ·  UDP через прокси блокируется",
+        "TLS and CONNECT accepted  ·  Proxied UDP is blocked",
+    ),
+    (
         "Обновите службу Windows в настройках",
         super::ipc::service::UPDATE_REQUIRED,
     ),

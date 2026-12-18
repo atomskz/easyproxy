@@ -4,7 +4,7 @@ use super::{
     identity, tcp, udp,
 };
 use crate::filter::{AddressFilter, AppRule};
-use crate::tunnel::Mode;
+use crate::tunnel::{Mode, Resolved, tls};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
@@ -155,6 +155,7 @@ pub struct Rules {
     pub(super) last_resume: AtomicU64,
     pub mode: Mode,
     pub server: SocketAddr,
+    pub(super) tls: Option<Arc<tls::Proxy>>,
     pub(super) local_proxy: bool,
     pub(super) auth: Option<crate::socks::Credentials>,
     active: AtomicBool,
@@ -162,7 +163,14 @@ pub struct Rules {
 }
 impl Rules {
     pub fn new(paths: Vec<PathBuf>, mode: Mode, server: SocketAddr) -> io::Result<Arc<Self>> {
-        Self::with_auth(
+        Self::from_server(paths, mode, server.into())
+    }
+    pub(super) fn from_server(
+        paths: Vec<PathBuf>,
+        mode: Mode,
+        server: Resolved,
+    ) -> io::Result<Arc<Self>> {
+        Self::resolved(
             paths.into_iter().map(AppRule::from).collect(),
             mode,
             server,
@@ -174,6 +182,27 @@ impl Rules {
         mode: Mode,
         server: SocketAddr,
         auth: Option<crate::socks::Credentials>,
+    ) -> io::Result<Arc<Self>> {
+        Self::resolved(rules, mode, server.into(), auth)
+    }
+    pub(crate) fn resolved(
+        rules: Vec<AppRule>,
+        mode: Mode,
+        server: Resolved,
+        auth: Option<crate::socks::Credentials>,
+    ) -> io::Result<Arc<Self>> {
+        let endpoint = server.endpoint()?;
+        let tls = (mode == Mode::Https)
+            .then(|| tls::Proxy::new(&endpoint).map(Arc::new))
+            .transpose()?;
+        Self::build(rules, mode, server.address, auth, tls)
+    }
+    fn build(
+        rules: Vec<AppRule>,
+        mode: Mode,
+        server: SocketAddr,
+        auth: Option<crate::socks::Credentials>,
+        tls: Option<Arc<tls::Proxy>>,
     ) -> io::Result<Arc<Self>> {
         crate::proxy::validate(server)?;
         // A proxy on this PC may also listen on its LAN address. Check once
@@ -213,6 +242,7 @@ impl Rules {
             last_resume: AtomicU64::new(0),
             mode,
             server,
+            tls,
             local_proxy,
             auth,
             active: AtomicBool::new(false),
@@ -336,7 +366,15 @@ impl Relay {
             self.rules.replace_active(&[]);
             return Ok(());
         }
-        let build = || Rules::with_auth(rules, self.rules.mode, self.rules.server, None);
+        let build = || {
+            Rules::build(
+                rules,
+                self.rules.mode,
+                self.rules.server,
+                None,
+                self.rules.tls.clone(),
+            )
+        };
         let next = if let Some(c) = &self.rules.client {
             c.as_user(build)?.for_client(c.clone())?
         } else {

@@ -152,7 +152,7 @@ impl Window {
 
     fn confirm_http(&mut self, ui: &mut Ui) {
         let tr = translator(self.config.prefs.english);
-        ui.label(tr("HTTP CONNECT блокирует UDP для адресов, направленных через прокси. Исключения идут напрямую. Голос в Discord и QUIC могут перестать работать.","HTTP CONNECT blocks UDP for destinations routed through the proxy. Excluded addresses still connect directly. Discord voice and QUIC may stop working."));
+        ui.label(tr("HTTP и HTTPS блокируют UDP для адресов, направленных через прокси. Исключения идут напрямую. Голос в Discord и QUIC могут перестать работать.","HTTP and HTTPS block UDP for destinations routed through the proxy. Excluded addresses still connect directly. Discord voice and QUIC may stop working."));
         ui.label(tr(
             "Для передачи UDP выберите SOCKS5.",
             "Use SOCKS5 for UDP.",

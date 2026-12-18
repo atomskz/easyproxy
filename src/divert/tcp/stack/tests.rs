@@ -4,15 +4,22 @@ use super::*;
 use crate::tunnel::{self, Mode};
 use std::{
     io::{Read, Write},
-    net::TcpListener,
+    net::{Shutdown, TcpListener},
     sync::mpsc,
     thread,
 };
+use tokio_rustls::rustls::{ServerConnection, StreamOwned};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
     let mock = TcpListener::bind("127.0.0.1:0")?;
     let server = mock.local_addr()?;
+    let (tls, config) = if mode == Mode::Https {
+        let (client, config) = tunnel::tls::tests::pair();
+        (Some(client), Some(config))
+    } else {
+        (None, None)
+    };
     let data: Vec<_> = (0..1_048_576_u32).map(|i| (i ^ (i >> 11)) as u8).collect();
     let expected = data.clone();
     let proxy = thread::spawn(move || -> io::Result<()> {
@@ -25,22 +32,37 @@ fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
             assert_eq!(hello, [5, 1, 0]);
             s.write_all(&[5, 0])?;
         }
+        let mut secure = config
+            .map(|c| StreamOwned::new(ServerConnection::new(c).unwrap(), s.try_clone().unwrap()));
+        trait Duplex: Read + Write {}
+        impl<S: Read + Write> Duplex for S {}
+        let io: &mut dyn Duplex = if let Some(tls) = &mut secure {
+            tls
+        } else {
+            &mut s
+        };
         let cmd = mode.request(flow.remote);
         let mut got = vec![0; cmd.len()];
-        s.read_exact(&mut got)?;
+        io.read_exact(&mut got)?;
         assert_eq!(got, cmd);
         let mut reply = match mode {
             Mode::Socks5 => vec![5, 0, 0, 1, 127, 0, 0, 1, 8, 2],
-            Mode::Http => b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+            Mode::Http | Mode::Https => b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
         };
         reply.extend(b"early");
-        s.write_all(&reply)?;
+        io.write_all(&reply)?;
+        io.flush()?;
         got.clear();
-        s.read_to_end(&mut got)?;
+        io.read_to_end(&mut got)?;
         assert_eq!(got.len(), expected.len());
         assert!(got == expected);
         got.reverse();
-        s.write_all(&got)?;
+        io.write_all(&got)?;
+        io.flush()?;
+        if let Some(mut secure) = secure {
+            secure.conn.send_close_notify();
+            secure.flush()?;
+        }
         s.shutdown(Shutdown::Write)
     });
 
@@ -64,19 +86,33 @@ fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
     let relay = thread::spawn(move || -> io::Result<()> {
         let mut stack = Stack::new(flow, first);
         let mut stream = tunnel::dial(server)?;
-        let prefix = tunnel::establish(&mut stream, mode, flow.remote)?;
+        let prefix = if tls.is_some() {
+            stream.set_nonblocking(true)?;
+            vec![]
+        } else {
+            tunnel::establish(&mut stream, mode, flow.remote)?
+        };
         let grant = crate::divert::route::Grant::default();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(stack.relay(
-                stream,
-                prefix,
-                rx,
-                &AtomicBool::new(false),
-                &grant,
-                &mut |p| to_app.send(p.to_vec()).map_err(io::Error::other),
-            ))?;
+            .block_on(async {
+                let socket = tokio::net::TcpStream::from_std(stream)?;
+                let socket: Box<dyn super::super::Transport> = match tls {
+                    Some(proxy) => Box::new(proxy.establish(socket, flow.remote, None).await?),
+                    None => Box::new(socket),
+                };
+                stack
+                    .relay(
+                        socket,
+                        prefix,
+                        rx,
+                        &AtomicBool::new(false),
+                        &grant,
+                        &mut |p| to_app.send(p.to_vec()).map_err(io::Error::other),
+                    )
+                    .await
+            })?;
         assert_eq!(grant.meter.tx.load(Relaxed), 1_048_576);
         assert_eq!(grant.meter.rx.load(Relaxed), 1_048_581);
         Ok(())
@@ -186,6 +222,17 @@ fn rejecting_direct_activity_closes_the_local_socket_for_both_ip_families() -> i
         assert_eq!(app.socket().state(), State::Closed);
     }
     Ok(())
+}
+
+#[test]
+fn https_half_close_read_ahead_and_plaintext_meters() -> io::Result<()> {
+    transfer(
+        Mode::Https,
+        Flow {
+            local: "[2001:db8:1::1]:32000".parse().unwrap(),
+            remote: "[2001:db8:2::1]:443".parse().unwrap(),
+        },
+    )
 }
 
 #[test]

@@ -211,6 +211,7 @@ fn check(
             && !incoming.syn
             && match mode {
                 Mode::Socks5 => reply.starts_with(&[5, 0, 5, 2, 0]),
+                Mode::Https => false,
                 Mode::Http => reply.starts_with(b"HTTP/1.1 407 "),
             };
     }
@@ -218,6 +219,7 @@ fn check(
         return false;
     }
     match mode {
+        Mode::Https => false,
         Mode::Http => {
             let Some(h) = header(&reply) else {
                 return false;
@@ -258,6 +260,7 @@ fn deny_connect(mut socket: TcpStream, mode: Mode) -> io::Result<()> {
         return Err(io::Error::other("unexpected CONNECT"));
     }
     match mode {
+        Mode::Https => Err(io::Error::other("plaintext audit does not support TLS")),
         Mode::Http => socket
             .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"),
         Mode::Socks5 => socket.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]),

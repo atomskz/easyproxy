@@ -364,7 +364,7 @@ impl Window {
             15.,
         );
         if b.clicked() && enabled {
-            if idle && self.config.mode == Mode::Http {
+            if idle && self.config.mode.tcp_only() {
                 self.dialog = Some(Dialog::ConfirmHttp);
             } else if idle {
                 self.start(false);
@@ -462,6 +462,14 @@ impl Window {
         } else if self.usage.diagnostics.routing_errors() > 0 {
             (
                 tr("Возникли ошибки перенаправления", "Routing errors detected"),
+                p.warn,
+            )
+        } else if self.config.mode == Mode::Https {
+            (
+                tr(
+                    "HTTPS · UDP через прокси блокируется",
+                    "HTTPS · Proxied UDP is blocked",
+                ),
                 p.warn,
             )
         } else if self.config.mode == Mode::Http {

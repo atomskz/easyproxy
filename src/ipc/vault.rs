@@ -62,7 +62,7 @@ fn protect(input: &[u8], mode: Mode, server: &str, seal: bool) -> io::Result<Zer
 }
 impl Locked {
     pub fn seal(auth: &Credentials, mode: Mode, server: impl ToString) -> io::Result<Self> {
-        auth.validate(mode == Mode::Http)?;
+        auth.validate(mode.tcp_only())?;
         let server = server.to_string();
         let bytes = Zeroizing::new(serde_json::to_vec(&(&auth.username, &auth.password))?);
         Ok(Self {
@@ -78,7 +78,7 @@ impl Locked {
         let data = protect(&self.ciphertext, mode, &self.server, false)?;
         let (username, password) = serde_json::from_slice(&data)?;
         let c = Credentials { username, password };
-        c.validate(mode == Mode::Http)?;
+        c.validate(mode.tcp_only())?;
         Ok(c)
     }
 }

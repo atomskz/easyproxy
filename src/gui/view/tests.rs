@@ -23,6 +23,44 @@ fn click(pos: Pos2) -> Vec<Event> {
 }
 
 #[test]
+fn proxy_selector_fits_minimum_window_in_both_languages_at_scaled_dpi() {
+    for english in [false, true] {
+        for dpi in [0.8, 1., 1.25, 1.5, 2., 2.8] {
+            let ctx = Context::default();
+            fonts(&ctx);
+            let mut app = Window::new(Config::default(), false);
+            app.config.prefs.english = english;
+            app.config.select_mode(Mode::Https);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let frame = ctx.run(input, |ctx| app.view(ctx));
+            for (i, label) in ["SOCKS5", "HTTP", "HTTPS"].iter().enumerate() {
+                let area = rect(40. + i as f32 * 59., 153., 59., 32.);
+                assert!(
+                    area.contains_rect(text_rect(&frame, label)),
+                    "{label} at {dpi}"
+                );
+            }
+            let tr = translator(english);
+            let login = text_rect(&frame, tr("Вход", "Login"));
+            let check = text_rect(&frame, tr("Проверить", "Check"));
+            assert!(login.right() < check.left() && check.right() < crate::MIN.x);
+            assert!(
+                text_rect(&frame, "HTTPS").right()
+                    < text_rect(&frame, tr("Адрес", "Address")).left()
+            );
+        }
+    }
+}
+
+#[test]
 fn address_field_splits_pasted_endpoints_and_locks_while_routing() {
     for (paste, host, port) in [
         ("proxy.example.org:1080", "proxy.example.org", "1080"),

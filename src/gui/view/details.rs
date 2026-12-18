@@ -315,12 +315,16 @@ impl Window {
                 ),
             );
         }
-        if self.config.mode == Mode::Http {
+        ui.label(tr(
+            "HTTPS шифрует соединение до прокси. Укажите имя или IP из сертификата прокси. По умолчанию используется порт 443. Для UDP выберите SOCKS5.",
+            "HTTPS encrypts the connection to the proxy. Enter a hostname or IP listed in its certificate. The default port is 443. Use SOCKS5 for UDP.",
+        ));
+        if self.config.mode.tcp_only() {
             ui.colored_label(
                 p.warn,
                 tr(
-                    "HTTP CONNECT блокирует UDP только для адресов, направленных через прокси.",
-                    "HTTP CONNECT blocks UDP only for destinations routed through the proxy.",
+                    "HTTP и HTTPS блокируют UDP только для адресов, направленных через прокси.",
+                    "HTTP and HTTPS block UDP only for destinations routed through the proxy.",
                 ),
             );
         }

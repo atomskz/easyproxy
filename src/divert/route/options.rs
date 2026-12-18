@@ -21,7 +21,8 @@ impl Options {
         let mode = match args.first().map(String::as_str) {
             Some("socks5") => Mode::Socks5,
             Some("http") => Mode::Http,
-            _ => return Err(io::Error::other("route requires socks5 or http")),
+            Some("https") => Mode::Https,
+            _ => return Err(io::Error::other("route requires socks5, http or https")),
         };
         let mut server = None;
         let mut seconds = None;
@@ -56,7 +57,7 @@ impl Options {
         }
         let server = mode.resolve_server(server)?;
         Ok(Self {
-            rules: Rules::new(apps, mode, server)?,
+            rules: Rules::from_server(apps, mode, server)?,
             duration: Duration::from_secs(seconds),
         })
     }
@@ -71,9 +72,9 @@ impl Options {
         for (path, _) in rules.apps.read().unwrap().active.iter() {
             println!("  {}", path.display());
         }
-        if rules.mode == Mode::Http {
+        if rules.mode.tcp_only() {
             eprintln!(
-                "WARNING: HTTP CONNECT only supports TCP. Selected UDP will be blocked (including voice and QUIC)."
+                "WARNING: CONNECT only supports TCP. Selected UDP will be blocked (including voice and QUIC)."
             );
         }
         println!(
@@ -99,6 +100,29 @@ mod tests {
     use super::super::same_exe;
     use super::*;
     use std::path::Path;
+    #[test]
+    fn https_cli_preserves_dns_identity_and_defaults_to_443() -> io::Result<()> {
+        let default = Options::parse(&["https".into(), "client.exe".into()])?;
+        assert_eq!(default.rules.server, "127.0.0.1:443".parse().unwrap());
+        assert!(default.rules.tls.is_some());
+        assert_eq!(
+            Mode::Https.resolve_server(Some("127.0.0.1"))?.address,
+            default.rules.server
+        );
+        assert_eq!(
+            Mode::Https.resolve_server(Some("[::1]"))?.address,
+            "[::1]:443".parse().unwrap()
+        );
+        let proxy = Mode::Https.resolve_server(Some("[::1]:8443"))?;
+        assert_eq!(proxy.endpoint()?.to_string(), "[::1]:8443");
+        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let host = format!("localhost:{}", socket.local_addr()?.port());
+        let resolved = Mode::Https.resolve_server(Some(&host))?;
+        assert_eq!(resolved.endpoint()?.to_string(), host);
+        assert!(resolved.address.ip().is_loopback());
+        Ok(())
+    }
+
     #[test]
     fn combine_file_and_explicit_paths_without_duplicates() -> io::Result<()> {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");

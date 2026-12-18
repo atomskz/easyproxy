@@ -378,6 +378,46 @@ impl Drop for Router {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Direct,
+    Block,
+    Associate,
+}
+
+fn action(mode: Mode, selected: bool) -> Action {
+    if !selected {
+        Action::Direct
+    } else if mode.tcp_only() {
+        Action::Block
+    } else {
+        Action::Associate
+    }
+}
+
+#[test]
+fn connect_modes_block_selected_udp_and_keep_direct_exceptions() -> io::Result<()> {
+    use crate::filter::AppRule;
+    let path = PathBuf::from("client.exe");
+    let mut rule = AppRule::from(path.clone());
+    rule.filter.addresses.push("192.0.2.0/24".parse().unwrap());
+    rule.filter.bypass_private = true;
+    for mode in [Mode::Https, Mode::Http, Mode::Socks5] {
+        let rules = Rules::with_auth(vec![rule.clone()], mode, mode.default_server(), None)?;
+        let decide = |ip: &str| action(mode, rules.grant_for(&path, ip.parse().unwrap()).is_some());
+        assert_eq!(decide("192.0.2.10"), Action::Direct);
+        assert_eq!(decide("fd00::1"), Action::Direct);
+        let expected = if mode == Mode::Socks5 {
+            Action::Associate
+        } else {
+            Action::Block
+        };
+        assert_eq!(decide("198.51.100.10"), expected);
+        assert_eq!(decide("2001:db8::1"), expected);
+    }
+    Ok(())
+}
+
 impl Router {
     fn direct(&self, addr: &Address, packet: &[u8]) -> io::Result<()> {
         self.ctx.handle.forward(addr, packet)?;
@@ -391,7 +431,7 @@ impl Router {
         addr: &Address,
         packet: &[u8],
     ) -> io::Result<()> {
-        if binding.grant.is_some() {
+        if action(self.ctx.rules.mode, binding.grant.is_some()) == Action::Block {
             self.ctx.stats.blocked.fetch_add(1, Relaxed);
             return Ok(());
         }
@@ -459,7 +499,7 @@ impl Router {
             if binding.socket_event {
                 self.ctx.stats.socket_hits.fetch_add(1, Relaxed);
             }
-            if binding.grant.is_none() || self.ctx.rules.mode == Mode::Http {
+            if action(self.ctx.rules.mode, binding.grant.is_some()) != Action::Associate {
                 let result = self.without_relay(flow, &binding, &addr, packet);
                 if self.decisions.len() < 8192 {
                     self.decisions.insert(flow, (binding, now));

@@ -210,6 +210,60 @@ fn listen(name: &str, owner: &str) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn https_start_over_local_pipe_with_and_without_service_identity() -> std::io::Result<()> {
+        use crate::{
+            divert::account::current_sid,
+            ipc::{self, Command, MAX_REQUEST, vault::Locked},
+            proxy::Endpoint,
+            socks::Credentials,
+            tunnel::{Mode, Resolved},
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let name = format!(r"\\.\pipe\easyproxy-tls-test-{}", std::process::id());
+        let owner = current_sid()?;
+        let mut server = super::listen(&name, &owner)?;
+        let mut client = super::super::open_pipe(&name)?;
+        let peer = Arc::new(super::peer(&server, &owner)?);
+        let address = "127.0.0.1:8443".parse().unwrap();
+        let endpoint = Endpoint::new("proxy.example.test", 8443)?;
+        let credentials = Credentials {
+            username: "test-user".into(),
+            password: "example-secret".into(),
+        };
+        let login = Locked::seal(&credentials, Mode::Https, &endpoint)?;
+        for identity in [None, Some(&peer)] {
+            for host in ["proxy.example.test", "other.example.test", "127.0.0.1"] {
+                let resolved = Resolved::new(&Endpoint::new(host, 8443)?, address)?;
+                let start = Command::Start(
+                    Mode::Https,
+                    resolved,
+                    vec![PathBuf::from("example.exe").into()],
+                    Some(login.clone()),
+                );
+                let bytes = serde_json::to_vec(&start)?;
+                let json = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !json.contains(&credentials.password) && !json.contains(&credentials.username)
+                );
+                ipc::write_frame(&mut client, &bytes, MAX_REQUEST)?;
+                if identity.is_some() {
+                    super::await_message(&server)?;
+                }
+                let received = ipc::receive(&mut server, MAX_REQUEST)?;
+                let rules = ipc::start_rules(received, identity);
+                if host == "proxy.example.test" {
+                    let rules = rules?;
+                    assert_eq!(rules.mode, Mode::Https);
+                    assert_eq!(rules.server, address);
+                } else {
+                    assert!(rules.is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn client_can_open_pipe_with_limited_access() -> std::io::Result<()> {
         use super::super::open_pipe;
         use std::{

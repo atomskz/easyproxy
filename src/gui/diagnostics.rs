@@ -71,6 +71,20 @@ pub(super) fn label(cause: Cause, tcp: bool, tr: Translate) -> &'static str {
         ),
         Cause::Refused => tr("Отказ CONNECT", "CONNECT refused"),
         Cause::Authentication => tr("Отказ в доступе к прокси", "Proxy access denied"),
+        Cause::TlsUntrusted => tr(
+            "Недоверенный сертификат прокси",
+            "Untrusted proxy certificate",
+        ),
+        Cause::TlsValidity => tr(
+            "Сертификат вне срока действия",
+            "Proxy certificate outside validity period",
+        ),
+        Cause::TlsName => tr(
+            "Имя прокси не совпадает с сертификатом",
+            "Proxy certificate name mismatch",
+        ),
+        Cause::TlsTimeout => tr("Таймаут TLS", "TLS handshake timeout"),
+        Cause::TlsHandshake => tr("Ошибка подключения по TLS", "TLS handshake failed"),
         Cause::HandshakeTimeout => tr("Таймаут подключения через прокси", "Proxy setup timeout"),
         Cause::Handshake if tcp => tr("Другие ошибки CONNECT", "Other CONNECT failures"),
         Cause::Handshake => tr("Ошибка открытия UDP ASSOCIATE", "UDP ASSOCIATE failed"),
@@ -122,6 +136,7 @@ impl Report {
         let mode = match usage.mode {
             Some(Mode::Socks5) => "SOCKS5",
             Some(Mode::Http) => "HTTP CONNECT",
+            Some(Mode::Https) => "HTTPS CONNECT",
             None => "—",
         };
         let activity = Section {

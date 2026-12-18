@@ -84,6 +84,7 @@ impl Event {
             Self::Waiting => tr("Ожидание прокси", "Waiting for proxy"),
             Self::Cancelled => tr("Запуск отменён", "Start cancelled"),
             Self::Starting(Mode::Socks5) => tr("Запуск через SOCKS5", "Starting via SOCKS5"),
+            Self::Starting(Mode::Https) => tr("Запуск через HTTPS", "Starting via HTTPS"),
             Self::Starting(Mode::Http) => {
                 tr("Запуск через HTTP CONNECT", "Starting via HTTP CONNECT")
             }

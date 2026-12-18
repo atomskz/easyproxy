@@ -83,7 +83,10 @@ pub struct Config {
 
     pub host: String,
     pub port: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     alternate_port: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    ports: std::collections::BTreeMap<Mode, String>,
     pub apps: Vec<Item>,
     pub prefs: Preferences,
     pub logins: Vec<Locked>,
@@ -96,6 +99,7 @@ impl Default for Config {
             host: Mode::Socks5.default_server().ip().to_string(),
             port: Mode::Socks5.default_server().port().to_string(),
             alternate_port: None,
+            ports: Default::default(),
             apps: vec![],
             prefs: Preferences::default(),
             logins: vec![],
@@ -152,11 +156,21 @@ impl Config {
         if self.mode == mode {
             return;
         }
+        // Profiles through 0.2.2 stored only the other protocol's port.
+        if let Some(port) = self.alternate_port.take() {
+            let other = if self.mode == Mode::Socks5 {
+                Mode::Http
+            } else {
+                Mode::Socks5
+            };
+            self.ports.entry(other).or_insert(port);
+        }
         let port = self
-            .alternate_port
-            .take()
+            .ports
+            .remove(&mode)
             .unwrap_or_else(|| mode.default_server().port().to_string());
-        self.alternate_port = Some(std::mem::replace(&mut self.port, port));
+        self.ports
+            .insert(self.mode, std::mem::replace(&mut self.port, port));
         self.mode = mode;
     }
     pub fn server(&self) -> Result<Endpoint, String> {
@@ -175,8 +189,8 @@ impl Config {
             .iter()
             .find(|a| a.server == server && a.mode == self.mode)
     }
-    // Keep saved credentials bound to the configured name. Only the encrypted
-    // session copy passed to the worker is bound to the selected numeric IP.
+    // HTTPS keeps the DNS identity through IPC and certificate verification.
+    // The original protocols still rekey their session copy to the chosen IP.
     pub fn session_login(&self, server: SocketAddr) -> io::Result<Option<Locked>> {
         let Some(login) = self.login() else {
             return Ok(None);
@@ -186,6 +200,9 @@ impl Config {
             if ip != server {
                 return Err(io::Error::other("proxy credentials do not match endpoint"));
             }
+            return Ok(Some(login.clone()));
+        }
+        if self.mode == Mode::Https {
             return Ok(Some(login.clone()));
         }
         let credentials = login.open(self.mode, endpoint)?;
@@ -305,6 +322,49 @@ mod tests {
                 english
             );
         }
+    }
+
+    #[test]
+    fn legacy_ports_and_https_logins_survive_restart() -> io::Result<()> {
+        let mut old = serde_json::to_value(Config::default())?;
+        old["mode"] = "Http".into();
+        old["port"] = "8080".into();
+        old["alternate_port"] = "1080".into();
+        old["host"] = "proxy.example.test".into();
+        assert!(old.get("ports").is_none());
+        let mut config: Config = serde_json::from_value(old)?;
+        config.select_mode(Mode::Https);
+        assert_eq!(config.port, "443");
+        config.port = "8443".into();
+        let endpoint = config.server().unwrap();
+        let c = easyproxy::socks::Credentials {
+            username: "name".into(),
+            password: "example-secret".into(),
+        };
+        config
+            .logins
+            .push(Locked::seal(&c, Mode::Https, &endpoint)?);
+        let saved = serde_json::to_string(&config)?;
+        assert!(!saved.contains(&c.password));
+        let mut config: Config = serde_json::from_str(&saved)?;
+        assert_eq!(config.mode, Mode::Https);
+        let ip = "192.0.2.1:8443".parse().unwrap();
+        let session = config.session_login(ip)?.unwrap();
+        assert!(session.open(Mode::Https, &endpoint)?.password == c.password);
+        assert!(session.open(Mode::Http, &endpoint).is_err());
+        assert!(session.open(Mode::Https, ip).is_err());
+        config.select_mode(Mode::Socks5);
+        assert_eq!(config.port, "1080");
+        config.select_mode(Mode::Http);
+        assert_eq!(config.port, "8080");
+        config.port = "8443".into();
+        assert!(config.login().is_none());
+        config.select_mode(Mode::Https);
+        assert_eq!(config.port, "8443");
+        assert!(config.login().is_some());
+        config.host = "other.example.test".into();
+        assert!(config.login().is_none());
+        Ok(())
     }
 
     #[test]

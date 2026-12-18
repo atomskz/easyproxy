@@ -69,6 +69,10 @@ impl TrayStatus {
     fn menu_label(self) -> &'static str {
         let tr = translator(self.english);
         match self.action {
+            Some(RoutingAction::Start(Mode::Https)) => tr(
+                "Включить HTTPS (UDP через прокси блокируется)",
+                "Enable HTTPS routing (proxied UDP blocked)",
+            ),
             Some(RoutingAction::Start(Mode::Http)) => tr(
                 "Включить HTTP (UDP через прокси блокируется)",
                 "Enable HTTP routing (proxied UDP blocked)",
