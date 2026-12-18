@@ -1,6 +1,6 @@
 [package]
 name = "easyproxy"
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://github.com/atomskz/easyproxy"
 license = "MIT"
 edition = "2024"

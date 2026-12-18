@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.1] - 2026-12-18
+
+You can turn an app's rule off and back on in the same session. Apps that reconnect automatically can resume using the proxy without a restart.
+
+### Upgrade from 0.2.0
+
+- Stop routing, choose **Exit** from the tray menu and extract the entire ZIP. Open `bin\easyproxy-gui.exe` from the new folder. Your settings and saved logins carry over.
+- If you use the optional Windows service, select **Settings → Windows service → Update** and wait for **Running** before starting routing. The desktop app and service now use IPC version 5.
+
+### Changed
+
+- Turning off the last rule keeps the session and traffic counters active. The main window and tray show **All rules are off**. Click **Stop** or remove the last app to end the session.
+
+### Fixed
+
+- When you re-enable a rule, easyproxy closes matching direct TCP connections on their next activity after verifying the original process still owns them. This can briefly interrupt calls or downloads. If an app does not retry, reload the page or reconnect in the app. Connections opened before routing started are unaffected.
+- Recheck UDP ownership when Windows reports a conflicting System event during a direct send. Reuse the Windows table result only when the flow, socket generation and process identity still match.
+- Discard delayed TCP connection requests and matching retransmissions for verified, already closed sockets covered by an active rule. If ownership or socket state is uncertain, the existing direct fallback still applies.
+
 ## [0.2.0] - 2026-12-17
 
 Choose which destinations each app sends through the proxy, monitor active connections and review recent events. This release raises both routing limits from 64 to 256 and adds an in-place Windows service update.
@@ -117,6 +136,7 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.2.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.1
 [0.2.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.0
 [0.1.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.2
 [0.1.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.1.1
