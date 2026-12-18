@@ -184,6 +184,10 @@ impl Window {
             format!("До выхода из easyproxy в памяти хранятся последние {capacity} записей. Очистка журнала не сбрасывает счётчики.")
         });
         ui.label(tr("Зелёный индикатор означает, что приложение запущено. Синий переключатель включает правило для этого файла.","A green light means the app is running. The blue switch enables its rule."));
+        ui.label(tr(
+            "Если выключить все правила, сеанс продолжится. При повторном включении правила easyproxy закрывает подходящие прямые TCP-соединения при следующем обмене. Если приложение не подключилось само, повторите действие в нём.",
+            "Turning off all rules keeps the session open. When you re-enable a rule, easyproxy closes matching direct TCP connections on their next activity. If the app does not reconnect automatically, retry the action in the app.",
+        ));
         ui.label(tr("Фильтры адресов доступны в меню «…» приложения. Изменения действуют на новые TCP-соединения и следующие UDP-пакеты. Открытые TCP-соединения сохраняют маршрут.","Open an app’s … menu to set address filters. Changes apply to new TCP connections and subsequent UDP packets. Existing TCP connections keep their route."));
         if self.usage.diagnostics.unknown > 0 {
             ui.colored_label(

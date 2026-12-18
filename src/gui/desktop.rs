@@ -34,6 +34,7 @@ fn taskbar_created() -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TrayStatus {
     pub state: State,
+    pub all_off: bool,
     pub action: Option<RoutingAction>,
     pub english: bool,
     pub error: bool,
@@ -42,10 +43,18 @@ impl TrayStatus {
     fn color(self) -> egui::Color32 {
         use egui::Color32;
         match self.state {
-            State::Running => Color32::from_rgb(12, 168, 111),
+            State::Running if !self.all_off => Color32::from_rgb(12, 168, 111),
             State::Idle if self.error => Color32::from_rgb(207, 60, 78),
             State::Idle => Color32::from_rgb(113, 126, 146),
             _ => Color32::from_rgb(225, 151, 15),
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        if self.all_off {
+            translator(self.english)("Все правила выключены", "All rules are off")
+        } else {
+            self.state.label(self.english)
         }
     }
 
@@ -53,7 +62,7 @@ impl TrayStatus {
         if self.error {
             translator(self.english)("Ошибка · Откройте easyproxy", "Error · Open easyproxy")
         } else {
-            self.state.label(self.english)
+            self.label()
         }
     }
 
@@ -663,6 +672,7 @@ mod tests {
             let mut hwnd: HWND = ptr::null_mut();
             let status = TrayStatus {
                 state: State::Idle,
+                all_off: false,
                 action: Some(RoutingAction::Start(Mode::Socks5)),
                 english: false,
                 error: false,

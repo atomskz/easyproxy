@@ -1,10 +1,11 @@
-//! Match only the opening SYN. A selected connection never sends its original
-//! segments to the network. Process ownership excludes the relay's own sockets.
+//! Start tunnels only on the opening SYN. A restored rule can close a known
+//! direct socket locally so the application can retry through a new tunnel.
 mod stack;
 use super::route::{self, Rules};
 use super::tasks::{Active, Queue, QueueError, Receiver, Sessions};
 use super::{
     Address, Api, Handle, identity,
+    identity::review,
     packet_io::{Listener, SNIFF, open},
 };
 use crate::{
@@ -27,6 +28,9 @@ use std::{
 pub(super) const MAX_ACTIVE: usize = 256;
 const MAX_TRACKED: usize = 16384;
 const RETAIN: Duration = Duration::from_secs(120);
+// Keep quiet, established connections longer than SYN retransmissions.
+// The table is still capped and a local FIN or reset retires the owner.
+const DIRECT_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 
 pub(crate) fn parse(raw: &[u8]) -> Option<(Flow, TcpPacket<&[u8]>)> {
     let (src, dst, data): (IpAddr, IpAddr, _) = match raw.first()? >> 4 {
@@ -219,11 +223,41 @@ struct Entry {
     tx: Option<Queue>,
     closed: Arc<std::sync::OnceLock<Instant>>,
 }
+
+struct Direct {
+    seq: i32,
+    expires: Instant,
+    owner: Option<identity::DirectOwner>,
+}
+
+#[derive(Default)]
+struct Discarded(HashMap<Flow, (i32, u64, Instant)>);
+impl Discarded {
+    fn remember(&mut self, flow: Flow, seq: i32, epoch: u64) {
+        if self.0.len() < MAX_TRACKED {
+            self.0.insert(flow, (seq, epoch, Instant::now() + RETAIN));
+        }
+    }
+
+    fn repeat(&mut self, flow: Flow, seq: i32, epoch: u64) -> bool {
+        let Some(&(old, version, until)) = self.0.get(&flow) else {
+            return false;
+        };
+        if seq == old && epoch == version && Instant::now() < until {
+            return true;
+        }
+        self.0.remove(&flow);
+        false
+    }
+}
+
 struct Router {
     ctx: Arc<Context>,
+    review: review::Tcp,
+    discarded: Discarded,
     owners: identity::TcpOwners,
     selected: HashMap<Flow, Entry>,
-    direct: HashMap<Flow, (i32, Instant)>,
+    direct: HashMap<Flow, Direct>,
     workers: Sessions,
     cleaned: Instant,
 }
@@ -251,8 +285,11 @@ impl Router {
                     true
                 }
             });
-            self.direct.retain(|_, (_, t)| t.elapsed() < RETAIN);
             self.cleaned = Instant::now();
+            self.direct.retain(|_, entry| entry.expires > self.cleaned);
+            self.discarded
+                .0
+                .retain(|_, (_, _, until)| *until > self.cleaned);
         }
         if let Some(entry) = self.selected.get_mut(&flow) {
             if !syn || seq == entry.seq {
@@ -275,27 +312,75 @@ impl Router {
             }
             self.selected.remove(&flow);
         }
-        if !syn || self.direct.get(&flow).is_some_and(|(s, _)| *s == seq) {
+        if !syn {
+            if tcp.syn() || tcp.rst() || tcp.fin() {
+                // A SYN-ACK belongs to a locally accepted connection.
+                self.direct.remove(&flow);
+            } else if tcp.ack()
+                && let Some(entry) = self.direct.get_mut(&flow)
+                && let Some(owner) = &mut entry.owner
+            {
+                entry.expires = self.cleaned + DIRECT_IDLE;
+                if owner.reconnect(flow, &self.ctx.rules) {
+                    // This ACK belongs to a direct stream. Reply only to the
+                    // local application and never forward its pending payload.
+                    return self.reject(flow, addr, bytes);
+                }
+            }
+            return direct();
+        }
+        if self.direct.get(&flow).is_some_and(|entry| entry.seq == seq) {
             return direct();
         }
         self.direct.remove(&flow);
         let counters = &self.ctx.stats;
+        let mut remember = |owner| {
+            if self.direct.len() < MAX_TRACKED {
+                self.direct.insert(
+                    flow,
+                    Direct {
+                        seq,
+                        expires: Instant::now() + RETAIN,
+                        owner,
+                    },
+                );
+            }
+        };
+        let epoch = self
+            .ctx
+            .rules
+            .epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.discarded.repeat(flow, seq, epoch) {
+            return Ok(());
+        }
         let grant = match self.owners.target(flow, addr.timestamp, &self.ctx.rules) {
-            Ok(Some(grant)) => grant,
-            other => {
-                if let Err(e) = other {
-                    counters.unknown.fetch_add(1, Relaxed);
-                    counters
-                        .first
-                        .lock()
-                        .unwrap()
-                        .get_or_insert_with(|| e.to_string());
-                } else {
-                    counters.direct.fetch_add(1, Relaxed);
+            Ok(identity::TcpTarget::Proxy(grant)) => grant,
+            Ok(identity::TcpTarget::Direct(owner)) => {
+                counters.direct.fetch_add(1, Relaxed);
+                remember(Some(owner));
+                return direct();
+            }
+            Err(error) => {
+                let reason = match error {
+                    identity::TcpLookupError::MissingSyn => "no SYN_SENT row for TCP flow",
+                    identity::TcpLookupError::Other(reason) => reason,
+                };
+                counters.unknown.fetch_add(1, Relaxed);
+                counters
+                    .first
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| reason.to_string());
+                if matches!(error, identity::TcpLookupError::MissingSyn)
+                    && self
+                        .review
+                        .stale(&self.ctx.rules, flow, addr.timestamp, epoch)
+                {
+                    self.discarded.remember(flow, seq, epoch);
+                    return Ok(());
                 }
-                if self.direct.len() < MAX_TRACKED {
-                    self.direct.insert(flow, (seq, Instant::now()));
-                }
+                remember(None);
                 return direct();
             }
         };
@@ -419,6 +504,8 @@ impl Relay {
             audit: test.map(|(_, _, a)| a),
         });
         let mut router = Router {
+            review: review::tcp(&api, context.audit.is_none()),
+            discarded: Discarded::default(),
             ctx: context.clone(),
             owners: identity::TcpOwners::default(),
             selected: HashMap::new(),

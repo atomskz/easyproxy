@@ -30,6 +30,8 @@ pub(crate) struct Grant {
     // All filter revisions in one activation share the TCP lifetime and meter.
     revoked: Arc<AtomicBool>,
     udp_obsolete: AtomicBool,
+    // Nonzero only when this rule was restored during a running session.
+    pub(super) resumed_at: u64,
     filter: AddressFilter,
     pub meter: Arc<Meter>,
 }
@@ -82,6 +84,7 @@ pub struct Rules {
     pub(super) load_port: Option<u16>,
     apps: RwLock<Registry>,
     pub(super) epoch: AtomicU64,
+    pub(super) last_resume: AtomicU64,
     pub mode: Mode,
     pub server: SocketAddr,
     pub(super) local_proxy: bool,
@@ -139,6 +142,7 @@ impl Rules {
             load_port: None,
             apps: RwLock::new(Registry::new(apps)),
             epoch: AtomicU64::new(0),
+            last_resume: AtomicU64::new(0),
             mode,
             server,
             local_proxy,
@@ -189,10 +193,18 @@ impl Rules {
             .map(|(_, g)| g.clone())
     }
     fn apply(&self, next: &Rules) {
-        let fresh = next.apps.read().unwrap();
+        self.replace_active(&next.apps.read().unwrap().active);
+    }
+    fn replace_active(&self, fresh: &[(PathBuf, Arc<Grant>)]) {
         let mut current = self.apps.write().unwrap();
-        current.apply(&fresh.active);
-        self.epoch.fetch_add(1, Ordering::Release);
+        let epoch = self.epoch.load(Ordering::Relaxed) + 1;
+        current.apply(fresh, epoch);
+        // Avoid new process lookups on direct connections for filter edits,
+        // disabling a rule or adding an unrelated application.
+        if current.active.iter().any(|(_, g)| g.resumed_at == epoch) {
+            self.last_resume.store(epoch, Ordering::Release);
+        }
+        self.epoch.store(epoch, Ordering::Release);
     }
     fn traffic(&self) -> Snapshot {
         self.apps.read().unwrap().snapshot()
@@ -250,6 +262,12 @@ impl Relay {
         Ok(Self { rules, tcp, udp })
     }
     pub fn update_rules(&self, rules: Vec<AppRule>) -> io::Result<()> {
+        if rules.is_empty() {
+            // Empty starts are invalid, but an active session can temporarily
+            // have every switch off. Revoke existing grants even if the proxy is down.
+            self.rules.replace_active(&[]);
+            return Ok(());
+        }
         let build = || Rules::with_auth(rules, self.rules.mode, self.rules.server, None);
         let next = if let Some(c) = &self.rules.client {
             c.as_user(build)?.for_client(c.clone())?

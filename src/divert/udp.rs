@@ -377,12 +377,21 @@ impl Router {
         self.ctx.stats.direct.fetch_add(1, Relaxed);
         Ok(())
     }
-    fn without_relay(&self, blocked: bool, addr: &Address, packet: &[u8]) -> io::Result<()> {
-        if blocked {
+    fn without_relay(
+        &self,
+        flow: Flow,
+        binding: &Binding,
+        addr: &Address,
+        packet: &[u8],
+    ) -> io::Result<()> {
+        if binding.grant.is_some() {
             self.ctx.stats.blocked.fetch_add(1, Relaxed);
             return Ok(());
         }
-        self.direct(addr, packet)
+        if let Some(window) = identity::DirectWindow::measure(|| self.direct(addr, packet))? {
+            self.ctx.owners.sent_direct(flow, binding, window);
+        }
+        Ok(())
     }
     fn route(&mut self, addr: Address, packet: &[u8]) -> io::Result<()> {
         if !self.ctx.rules.active() {
@@ -415,7 +424,7 @@ impl Router {
             && t.elapsed() < Duration::from_secs(2)
             && owners.valid(flow, b)
         {
-            return self.without_relay(b.grant.is_some(), &addr, packet);
+            return self.without_relay(flow, b, &addr, packet);
         }
         self.decisions.remove(&flow);
         let reuse = self
@@ -442,11 +451,11 @@ impl Router {
                 self.ctx.stats.socket_hits.fetch_add(1, Relaxed);
             }
             if binding.grant.is_none() || self.ctx.rules.mode == Mode::Http {
-                let blocked = binding.grant.is_some();
+                let result = self.without_relay(flow, &binding, &addr, packet);
                 if self.decisions.len() < 8192 {
                     self.decisions.insert(flow, (binding, now));
                 }
-                return self.without_relay(blocked, &addr, packet);
+                return result;
             }
             if self.workers.full()? {
                 self.ctx.stats.limited.fetch_add(1, Relaxed);

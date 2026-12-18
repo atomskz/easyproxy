@@ -5,20 +5,22 @@ use super::{
     route::{Grant, Rules},
 };
 use crate::flow::Flow;
+pub(super) mod review;
 use std::sync::Arc;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INSUFFICIENT_BUFFER,
     NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
-        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE, MIB_TCP_STATE_ESTAB,
+        MIB_TCP_STATE_SYN_SENT, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
+        UDP_TABLE_OWNER_PID,
     },
     System::Performance::QueryPerformanceCounter,
 };
@@ -27,7 +29,7 @@ use windows_sys::Win32::{
 enum Table {
     Udp,
     TcpListeners,
-    Connecting(SocketAddr),
+    Tcp(SocketAddr, MIB_TCP_STATE),
 }
 
 fn table(local: SocketAddr, kind: Table) -> io::Result<Vec<u32>> {
@@ -51,7 +53,7 @@ fn query_table(local: SocketAddr, kind: Table, data: &mut Vec<u32>) -> io::Resul
                 Table::TcpListeners => {
                     GetExtendedTcpTable(buf, &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
                 }
-                Table::Connecting(_) => GetExtendedTcpTable(
+                Table::Tcp(..) => GetExtendedTcpTable(
                     buf,
                     &mut size,
                     0,
@@ -116,10 +118,11 @@ fn owner_rows(local: SocketAddr, kind: Table, data: &[u32]) -> io::Result<Vec<u3
     match kind {
         Table::Udp => read_rows!(MIB_UDPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID),
         Table::TcpListeners => read_rows!(MIB_TCPROW_OWNER_PID, MIB_TCP6ROW_OWNER_PID),
-        Table::Connecting(remote) => {
-            // Only SYN_SENT rows match a new locally initiated connection.
+        Table::Tcp(remote, expected) => {
             let matches = |state: u32, ip: IpAddr, port: u32| {
-                state == 3 && ip == remote.ip() && u16::from_be(port as u16) == remote.port()
+                state == expected as u32
+                    && ip == remote.ip()
+                    && u16::from_be(port as u16) == remote.port()
             };
             if local.is_ipv4() {
                 for row in rows!(MIB_TCPROW_OWNER_PID) {
@@ -156,12 +159,12 @@ fn owner_rows(local: SocketAddr, kind: Table, data: &[u32]) -> io::Result<Vec<u3
 }
 
 fn matches_target(
-    pid: u32,
+    owner: &Owner,
     selected: &Rules,
     flow: Flow,
 ) -> Result<Option<Arc<Grant>>, &'static str> {
-    let Owner { path, created, .. } = lookup(pid).ok_or("process no longer available")?;
-    let Some(grant) = selected.grant_for(&path, flow.remote.ip()) else {
+    let pid = owner.pid;
+    let Some(grant) = selected.grant_for(&owner.path, flow.remote.ip()) else {
         return Ok(None);
     };
     if pid == std::process::id()
@@ -172,10 +175,80 @@ fn matches_target(
     {
         return Ok(None);
     }
-    if lookup(pid).ok_or("process exited")?.created != created {
+    if lookup(pid).ok_or("process exited")?.created != owner.created {
         return Err("process changed");
     }
     Ok(Some(grant))
+}
+
+pub(super) enum TcpTarget {
+    Proxy(Arc<Grant>),
+    Direct(DirectOwner),
+}
+
+pub(super) enum TcpLookupError {
+    MissingSyn,
+    Other(&'static str),
+}
+
+pub(super) fn tcp_target(
+    pid: u32,
+    selected: &Rules,
+    flow: Flow,
+) -> Result<TcpTarget, &'static str> {
+    let owner = lookup(pid).ok_or("process no longer available")?;
+    let checked = selected.last_resume.load(Ordering::Acquire);
+    Ok(match matches_target(&owner, selected, flow)? {
+        Some(grant) => TcpTarget::Proxy(grant),
+        None => TcpTarget::Direct(DirectOwner {
+            pid,
+            created: owner.created,
+            checked,
+        }),
+    })
+}
+
+// Only an observed outgoing SYN with a unique owner can opt into a reconnect.
+// Never infer direction from an established socket or retain executable paths.
+pub(super) struct DirectOwner {
+    pid: u32,
+    created: u64,
+    checked: u64,
+}
+
+impl DirectOwner {
+    pub(super) fn reconnect(&mut self, flow: Flow, rules: &Rules) -> bool {
+        let epoch = rules.last_resume.load(Ordering::Acquire);
+        if self.checked == epoch {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.checked, epoch);
+        let Some(owner) = lookup(self.pid) else {
+            return false;
+        };
+        if owner.created != self.created {
+            return false;
+        }
+        let Ok(Some(grant)) = matches_target(&owner, rules, flow) else {
+            return false;
+        };
+        if grant.resumed_at <= previous {
+            return false;
+        }
+        // Confirm the same process still owns this exact connection. A stale
+        // cache entry or reused port must not interrupt another application.
+        let rows = table(flow.local, Table::Tcp(flow.remote, MIB_TCP_STATE_ESTAB));
+        if rows.is_ok_and(|pids| pids == [self.pid])
+            && rules
+                .grant_for(&owner.path, flow.remote.ip())
+                .is_some_and(|g| Arc::ptr_eq(&g, &grant))
+        {
+            // Windows can challenge a reset if more data arrived in flight.
+            self.checked = previous;
+            return true;
+        }
+        false
+    }
 }
 
 /// A burst of already captured SYNs can share one Windows table read. A SYN
@@ -202,9 +275,10 @@ impl TcpOwners {
         flow: Flow,
         timestamp: i64,
         selected: &Rules,
-    ) -> Result<Option<Arc<Grant>>, &'static str> {
+    ) -> Result<TcpTarget, TcpLookupError> {
+        use TcpLookupError::{MissingSyn, Other};
         let start = Instant::now();
-        let kind = Table::Connecting(flow.remote);
+        let kind = Table::Tcp(flow.remote, MIB_TCP_STATE_SYN_SENT);
         let ipv4 = flow.local.is_ipv4();
         let mut reuse = self.covers(timestamp, ipv4);
         loop {
@@ -218,21 +292,21 @@ impl TcpOwners {
                 // SAFETY: WinDivert timestamps use QPC. Failure leaves reuse disabled.
                 let timed = unsafe { QueryPerformanceCounter(&mut before) } != 0;
                 query_table(flow.local, kind, &mut self.data)
-                    .map_err(|_| "TCP table unavailable")?;
+                    .map_err(|_| Other("TCP table unavailable"))?;
                 if timed {
                     self.sampled = Some((when, before, ipv4));
                 }
             }
-            let rows =
-                owner_rows(flow.local, kind, &self.data).map_err(|_| "TCP table unavailable")?;
+            let rows = owner_rows(flow.local, kind, &self.data)
+                .map_err(|_| Other("TCP table unavailable"))?;
             match rows.as_slice() {
-                [pid] => return matches_target(*pid, selected, flow),
+                [pid] => return tcp_target(*pid, selected, flow).map_err(Other),
                 _ if reuse => reuse = false,
                 [] if start.elapsed() < Duration::from_millis(5) => {
                     std::thread::sleep(Duration::from_millis(1))
                 }
-                [] => return Err("no SYN_SENT row for TCP flow"),
-                _ => return Err("ambiguous TCP owner"),
+                [] => return Err(MissingSyn),
+                _ => return Err(Other("ambiguous TCP owner")),
             }
         }
     }
@@ -266,11 +340,13 @@ fn addr(words: [u32; 4]) -> IpAddr {
     Ipv6Addr::from(value).into()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Hint {
     pid: u32,
     endpoint: u64,
     direct: bool,
+    timestamp: i64,
+    local_ip: IpAddr,
 }
 
 #[derive(Default)]
@@ -279,6 +355,54 @@ struct Port {
     // At most a small set of hints per live source port. A missing hint can
     // still be resolved via IP Helper (already-open sockets).
     hints: HashMap<SocketAddr, Hint>,
+    // Evidence only. Never return these PIDs as socket or table owners.
+    direct_sends: VecDeque<DirectSend>,
+}
+
+// Only a System CONNECT inside the actual direct send can be discounted.
+#[derive(Clone, Copy)]
+pub(super) struct DirectWindow {
+    start: i64,
+    end: i64,
+}
+
+fn counter() -> i64 {
+    let mut at = 0;
+    // SAFETY: the live output is a writable i64 in WinDivert's time base.
+    if unsafe { QueryPerformanceCounter(&mut at) } != 0 {
+        at
+    } else {
+        0
+    }
+}
+
+impl DirectWindow {
+    pub(super) fn measure(send: impl FnOnce() -> io::Result<()>) -> io::Result<Option<Self>> {
+        let start = counter();
+        send()?;
+        let end = counter();
+        Ok((start > 0 && end >= start).then_some(Self { start, end }))
+    }
+
+    fn during(self, at: i64) -> bool {
+        self.start > 0 && (self.start..=self.end).contains(&at)
+    }
+}
+
+const SEND_HISTORY_PER_PORT: usize = 8;
+
+struct DirectSend {
+    flow: Flow,
+    pid: u32,
+    created: u64,
+    window: DirectWindow,
+}
+
+impl Port {
+    fn invalidate(&mut self) {
+        self.generation += 1;
+        self.direct_sends = VecDeque::new();
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +414,7 @@ pub(super) struct Owners {
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
     pub pid: u32,
+    created: u64,
     pub generation: u64,
     pub grant: Option<Arc<Grant>>,
     pub socket_event: bool,
@@ -305,7 +430,7 @@ impl Owners {
         match (event.flags >> 8) & 255 {
             3 | 7 => {
                 p.hints.clear();
-                p.generation += 1;
+                p.invalidate();
             }
             4 => {
                 let remote = SocketAddr::new(addr(event.remote), event.remote_port);
@@ -318,10 +443,11 @@ impl Owners {
                     {
                         return;
                     }
-                    p.generation += 1;
+                    p.invalidate();
                 }
                 if p.hints.len() >= 64 {
                     p.hints.clear();
+                    p.direct_sends.clear();
                 }
                 p.hints.insert(
                     remote,
@@ -329,6 +455,8 @@ impl Owners {
                         pid: event.pid,
                         endpoint: event.endpoint,
                         direct: false,
+                        timestamp: event.timestamp,
+                        local_ip: addr(event.local),
                     },
                 );
             }
@@ -362,6 +490,67 @@ impl Owners {
         }
     }
 
+    // Only successful, unproxied sends with a unique IP Helper owner qualify.
+    // The socket callback may run before WinDivertSend returns, so correlate
+    // on the next lookup, never by blocking the callback around a send.
+    pub(super) fn sent_direct(&self, flow: Flow, b: &Binding, window: DirectWindow) {
+        if b.grant.is_some() || b.socket_event || b.pid == 4 || b.pid == 0 {
+            return;
+        }
+        let mut ports = self.ports.lock().unwrap();
+        let p = ports.entry(flow.local.port()).or_default();
+        if p.generation != b.generation {
+            return;
+        }
+        if p.direct_sends.len() == SEND_HISTORY_PER_PORT {
+            p.direct_sends.pop_front();
+        }
+        p.direct_sends.push_back(DirectSend {
+            flow,
+            pid: b.pid,
+            created: b.created,
+            window,
+        });
+    }
+
+    fn recheck_system(
+        &self,
+        flow: Flow,
+        generation: u64,
+        hint: Hint,
+        table_pid: u32,
+    ) -> Option<Owner> {
+        if hint.pid != 4 || (!hint.local_ip.is_unspecified() && hint.local_ip != flow.local.ip()) {
+            return None;
+        }
+        let created = {
+            let ports = self.ports.lock().unwrap();
+            let port = ports.get(&flow.local.port())?;
+            if port.generation != generation {
+                return None;
+            }
+            port.direct_sends
+                .iter()
+                .rev()
+                .find(|sent| {
+                    sent.flow == flow && sent.pid == table_pid && sent.window.during(hint.timestamp)
+                })?
+                .created
+        };
+        // Do not hold the socket lock across Windows process queries.
+        let owner = lookup(table_pid)?;
+        if owner.created != created {
+            return None;
+        }
+        let mut ports = self.ports.lock().unwrap();
+        let port = ports.get_mut(&flow.local.port())?;
+        if port.generation != generation || port.hints.get(&flow.remote) != Some(&hint) {
+            return None;
+        }
+        port.hints.remove(&flow.remote);
+        Some(owner)
+    }
+
     pub(super) fn resolve(&self, flow: Flow, selected: &Rules) -> Result<Binding, &'static str> {
         let start = Instant::now();
         let port = flow.local.port();
@@ -378,20 +567,32 @@ impl Owners {
         let event = hint(&ports);
         drop(ports);
         let rows = table(flow.local, Table::Udp).map_err(|_| "UDP table unavailable")?;
+        let mut rechecked = None;
         let pid = match (event, rows.as_slice()) {
             (Some(hint), [only]) if hint.pid == *only => hint.pid,
             (Some(hint), []) => hint.pid, // dual-stack socket may be listed under IPv6
             (None, [pid]) => *pid,
             (None, []) => return Err("no table row or socket event"),
-            (_, [_]) => return Err("UDP table differs from socket PID"),
+            (Some(hint), [only]) => {
+                rechecked = self.recheck_system(flow, generation, hint, *only);
+                if rechecked.is_none() {
+                    return Err("UDP table differs from socket PID");
+                }
+                *only
+            }
             _ => return Err("multiple UDP bindings"),
         };
-        let grant = matches_target(pid, selected, flow)?;
+        let socket_event = event.is_some() && rechecked.is_none();
+        let owner = rechecked
+            .or_else(|| lookup(pid))
+            .ok_or("process no longer available")?;
+        let grant = matches_target(&owner, selected, flow)?;
         let binding = Binding {
             pid,
+            created: owner.created,
             generation,
             grant,
-            socket_event: event.is_some(),
+            socket_event,
         };
         if !self.valid(flow, &binding) {
             return Err("socket generation changed");
@@ -446,6 +647,7 @@ mod tests {
             pid: 333,
             generation: 0,
             grant: None,
+            created: 1,
             socket_event: true,
         };
         let mut a = Address {
@@ -478,6 +680,7 @@ mod tests {
             pid: 333,
             generation: 0,
             grant: Some(Arc::default()),
+            created: 1,
             socket_event: true,
         };
         let mut a = Address {

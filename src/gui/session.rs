@@ -32,6 +32,7 @@ impl Window {
     pub(super) fn tray_status(&self, english: bool) -> desktop::TrayStatus {
         desktop::TrayStatus {
             state: self.state,
+            all_off: self.state == State::Running && !self.config.apps.iter().any(|a| a.enabled),
             action: self.routing_action(),
             english,
             error: self.state == State::Idle && matches!(self.notice, Some((_, true))),
@@ -59,13 +60,14 @@ impl Window {
         }
         self.notice = None;
         if self.worker.is_some() {
-            let paths = Item::enabled_rules(&next);
-            if paths.is_empty() {
+            // Removing the last row stops routing. A disabled row can be
+            // switched back on without losing the worker or session totals.
+            if next.is_empty() {
                 self.pending = Some(next);
                 self.stop();
                 return;
             }
-            if self.dispatch(Command::Update(paths)) {
+            if self.dispatch(Command::Update(Item::enabled_rules(&next))) {
                 self.pending = Some(next);
                 self.state = State::Updating;
             }

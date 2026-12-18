@@ -42,7 +42,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn apply(&mut self, fresh: &[Entry]) {
+    pub(super) fn apply(&mut self, fresh: &[Entry], epoch: u64) {
         let mut previous = std::mem::take(&mut self.active);
         self.active = fresh
             .iter()
@@ -57,6 +57,8 @@ impl Registry {
                         old.udp_obsolete.store(true, Ordering::Release);
                         Arc::new(Grant {
                             filter: next.filter.clone(),
+                            // A filter edit alone must never reset a direct socket.
+                            resumed_at: 0,
                             revoked: old.revoked.clone(),
                             meter: old.meter.clone(),
                             ..Default::default()
@@ -67,6 +69,7 @@ impl Registry {
                     // Reuse counters only. A new lifetime cannot revive old sockets.
                     Arc::new(Grant {
                         filter: next.filter.clone(),
+                        resumed_at: epoch,
                         meter,
                         ..Default::default()
                     })

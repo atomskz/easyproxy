@@ -148,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("PASS rejected concurrent controller and client self-rule");
             }
             session.commands.send(Command::Update(vec![]))?;
-            assert!(matches!(response()?, Event::Rejected(_)));
+            assert!(matches!(response()?, Event::Applied(s) if s.apps.len() == 1));
             session.commands.send(Command::Update(vec![
                 PathBuf::from("a".repeat(512 * 1024)).into(),
             ]))?;

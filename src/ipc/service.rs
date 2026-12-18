@@ -33,7 +33,8 @@ pub use install::{install, remove, update};
 use registration::Registration;
 
 const NAME: *const u16 = w!("EasyProxyRouting");
-const PROTOCOL: u32 = 4;
+// Running sessions accept an empty Update to suspend all rules.
+const PROTOCOL: u32 = 5;
 fn pipe_name() -> String {
     format!(r"\\.\pipe\easyproxy-routing-v{PROTOCOL}")
 }

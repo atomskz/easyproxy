@@ -76,7 +76,11 @@ You can add, remove or toggle rules while routing is active. Apps without an ena
 To change the executable or matching method, open the app's **…** menu, select **Remove from list**, then add the app again. If updates move the executable to a new folder, choose **By process name** when adding it. You can edit address filters in place.
 
 > [!IMPORTANT]
-> Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
+> Turning off the last rule keeps routing ready and preserves your counters. Click **Stop** to end the session. Removing the last app from the list also ends it.
+
+When you disable a rule, easyproxy closes its proxy tunnels. If you turn the rule back on during the same session, easyproxy closes matching direct TCP connections it tracked when they next send traffic. Apps that retry automatically reconnect through the proxy. This can briefly interrupt calls or downloads. If an app does not retry, reload the page or reconnect in the app. UDP uses the current rules on the next outgoing packet.
+
+Connections already open when you first start routing, connections that easyproxy can no longer identify and addresses excluded by your filters keep their direct route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
 
 easyproxy supports up to **256 simultaneous proxied TCP connections** and **256 SOCKS5 UDP sessions** across all selected apps. Each UDP session represents one local and remote address and port pair. Each uses a separate SOCKS5 association. Your proxy may have lower limits.
 
@@ -120,6 +124,14 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
 
 The log keeps the latest 200 entries in memory until you exit easyproxy. Each entry shows local time. Repeated problems of the same kind are grouped over ten seconds. Capacity rejections also count toward routing errors. The log omits addresses, executable paths, proxy credentials and packet contents.
+
+### UDP socket ownership
+
+When the Windows table is the only source of a direct UDP packet's owner, easyproxy retains up to eight successful send intervals per local port. A conflicting System CONNECT can be cleared only if its timestamp falls inside a send on the same flow, the socket generation is unchanged and a fresh Windows table lookup confirms a single owner with the same PID and process creation time. The current rules are applied again.
+
+### TCP owner checks
+
+When a SYN has no SYN_SENT row after the normal lookup, easyproxy checks the socket events already available before forwarding. It discards a stale SYN only when a unique CONNECT precedes the packet, the same endpoint and PID have already closed after that SYN, the process creation time and account match, and the active rule covers the destination. A fresh Windows table read must also show neither SYN_SENT nor ESTABLISHED for the flow. A changed rule, conflicting evidence or unavailable observer keeps the existing direct fallback. Retransmissions with the same endpoints and sequence number are suppressed for up to 120 seconds while the rule set is unchanged.
 
 ## Start with Windows
 

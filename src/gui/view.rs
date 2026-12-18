@@ -293,14 +293,14 @@ impl Window {
             ui.ctx()
                 .open_url(OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
         }
-        let label = self.state.label(self.config.prefs.english);
+        let status = self.tray_status(self.config.prefs.english);
         let color = match self.state {
             State::Idle => p.gray,
-            State::Running => GREEN,
+            State::Running if !status.all_off => GREEN,
             _ => p.warn,
         };
         lamp(ui, 85., 55., color);
-        text(ui, 96., 54., label, 13., p.sub, false);
+        text(ui, 96., 54., status.label(), 13., p.sub, false);
         let gear = rect(w - 216., 21., 42., 42.);
         let g =
             hit(ui, "settings", gear, self.editable()).on_hover_text(tr("Настройки", "Settings"));
