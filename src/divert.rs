@@ -1,6 +1,7 @@
 //! WinDivert 2.2 adapter. Existing owner benchmarks are strictly read-only.
 pub mod account;
 pub(crate) mod capture;
+pub mod diagnostics;
 mod identity;
 #[cfg(test)]
 mod load;

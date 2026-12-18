@@ -114,6 +114,7 @@ fn all_modals_close_from_the_top_right_and_fade_with_the_backdrop() {
         Dialog::Details(0),
         Dialog::Filters(0),
         Dialog::Info,
+        Dialog::Diagnostics,
         Dialog::Help,
         Dialog::ConfirmHttp,
         Dialog::Auth,
@@ -152,6 +153,41 @@ fn escape_and_backdrop_also_start_the_fade() {
         frame(&ctx, &mut app, 1., events);
         assert!(app.dialog.is_none());
         assert!(app.closing_popup.is_some());
+    }
+}
+
+#[test]
+fn toggling_the_only_rule_keeps_the_running_session() {
+    let (commands, rx) = mpsc::channel();
+    let (_tx, events) = mpsc::channel();
+    let mut app = Window::new(Config::default(), false);
+    app.config.apps = vec![Item {
+        path: "example.exe".into(),
+        enabled: true,
+        filter: AddressFilter {
+            bypass_private: true,
+            ..Default::default()
+        },
+    }];
+    app.worker = Some(Controller { commands, events });
+    app.state = State::Running;
+    for enabled in [false, true] {
+        let mut next = app.config.apps.clone();
+        next[0].enabled = enabled;
+        app.update_list(next);
+        assert_eq!(app.state, State::Updating);
+        assert_eq!(app.config.apps[0].enabled, !enabled);
+        let Command::Update(rules) = rx.try_recv().unwrap() else {
+            panic!("toggling the only rule stopped routing");
+        };
+        assert_eq!(rules.len(), usize::from(enabled));
+        if enabled {
+            assert!(rules[0].filter.bypass_private);
+        }
+        // Acknowledge in memory without persisting the test profile.
+        app.config.apps = app.pending.take().unwrap();
+        app.state = State::Running;
+        assert_eq!(app.routing_action(), Some(crate::RoutingAction::Stop));
     }
 }
 
@@ -430,6 +466,53 @@ fn dismissing_the_filter_editor_discards_changes() {
 }
 
 #[test]
+fn idle_only_does_not_raise_an_error_and_owner_warning_keeps_priority() {
+    use easyproxy::divert::diagnostics::Cause;
+    for english in [false, true] {
+        let tr = translator(english);
+        let ctx = Context::default();
+        fonts(&ctx);
+        let mut app = Window::new(Config::default(), false);
+        app.config.prefs.english = english;
+        app.config.mode = Mode::Socks5;
+        app.state = State::Running;
+        app.notice = None;
+        let paint = |app: &mut Window| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                    ..Default::default()
+                },
+                |ctx| app.view(ctx),
+            )
+        };
+        app.usage.diagnostics.tcp_errors = 78;
+        app.usage.diagnostics.tcp[Cause::Idle] = 78;
+        text_rect(
+            &paint(&mut app),
+            tr(
+                "Остальные приложения идут напрямую",
+                "Other apps connect directly",
+            ),
+        );
+        app.usage.diagnostics.tcp_errors += 1;
+        app.usage.diagnostics.tcp[Cause::OpeningTimeout] += 1;
+        text_rect(
+            &paint(&mut app),
+            tr("Возникли ошибки перенаправления", "Routing errors detected"),
+        );
+        app.usage.diagnostics.unknown = 10;
+        text_rect(
+            &paint(&mut app),
+            tr(
+                "Часть соединений могла пройти напрямую",
+                "Some connections may have gone direct",
+            ),
+        );
+    }
+}
+
+#[test]
 fn details_copy_all_events_and_clear_only_the_log() {
     use crate::LogEvent;
     for (english, size) in [(true, crate::MAX), (false, crate::MIN), (true, crate::MIN)] {
@@ -482,7 +565,7 @@ fn details_copy_all_events_and_clear_only_the_log() {
         let copy = text_center(&output, tr("Копировать", "Copy"));
         let clear = text_center(&output, tr("Очистить", "Clear"));
         let help = text_rect(&output, tr("Справка", "Help"));
-        assert!(help.right() < copy.x && copy.x < clear.x);
+        assert!(copy.x < clear.x && copy.y < help.top());
         let expected = app.journal.copy_text(english);
         assert_eq!(expected.lines().count(), 51);
         assert!(!expected.contains("private.example.org"));
@@ -517,5 +600,53 @@ fn details_copy_all_events_and_clear_only_the_log() {
         let log = text_center(&help_view, tr("Журнал событий", "Event log"));
         render(&mut app, 1.8, click(log));
         assert!(matches!(app.dialog, Some(Dialog::Info)));
+        let log_view = render(&mut app, 1.9, vec![]);
+        let details = text_center(&log_view, tr("Статистика", "Statistics"));
+        render(&mut app, 2., click(details));
+        assert!(matches!(app.dialog, Some(Dialog::Diagnostics)));
+        app.usage.sample(
+            easyproxy::divert::route::Snapshot {
+                apps: vec![easyproxy::divert::route::Traffic {
+                    path: "private-name.exe".into(),
+                    idle_timeouts: 7,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+        );
+        app.usage.diagnostics.tcp_errors = 8;
+        app.usage.diagnostics.tcp[easyproxy::divert::diagnostics::Cause::OpeningTimeout] = 1;
+        app.usage.diagnostics.stale_syn_dropped = 1;
+        app.usage.mode = Some(Mode::Socks5);
+        app.usage.diagnostics.tcp_attempts = 100;
+        app.usage.diagnostics.tcp_connected = 95;
+        app.usage.diagnostics.tcp[easyproxy::divert::diagnostics::Cause::Idle] = 7;
+        app.elapsed = Duration::from_secs(39_619);
+        let report = render(&mut app, 2.1, vec![]);
+        text_rect(&report, "private-name.exe");
+        let copy = text_rect(&report, tr("Копировать отчёт", "Copy report"));
+        assert!(rect.contains_rect(copy));
+        assert!(text_rect(&report, tr("О сеансе", "Session details")).right() < copy.left());
+        let copied = render(&mut app, 2.2, click(copy.center()));
+        let text = copied
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("report must be copyable even with an empty journal");
+        assert!(text.contains("11:00:19") && text.contains("SOCKS5"));
+        assert!(text.contains(tr("Таймауты простоя TCP\t7", "TCP idle timeouts\t7")));
+        assert!(text.contains(tr("Ошибки перенаправления\t1", "Routing errors\t1")));
+        assert!(text.contains(tr("Таймаут открытия TCP\t1", "TCP opening timeout\t1")));
+        assert!(text.contains(tr("Отброшено устаревших SYN\t1", "Stale SYNs discarded\t1")));
+        assert!(text.contains(tr("95,00%", "95.00%")));
+        assert!(!text.contains("private-name.exe"));
+        assert!(!text.contains("private.example.org"));
+        assert!(!text.contains(&app.config.host));
+        assert!(app.journal.entries().is_empty());
     }
 }

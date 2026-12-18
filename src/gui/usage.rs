@@ -10,10 +10,13 @@ use std::{
 struct Reading {
     rate: [f64; 2],
     total: [u64; 2],
+    idle_timeouts: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Usage {
+    pub(super) history: crate::diagnostics::History,
+    pub(super) mode: Option<easyproxy::tunnel::Mode>,
     readings: HashMap<PathBuf, Reading>,
     pub(super) diagnostics: Diagnostics,
     pub(super) active_tcp: u64,
@@ -38,7 +41,14 @@ impl Usage {
             let prev = self.reading(&entry.path);
             let total = [entry.rx, entry.tx];
             let rate = std::array::from_fn(|i| total[i].saturating_sub(prev.total[i]) as f64 / dt);
-            current.insert(entry.path, Reading { rate, total });
+            current.insert(
+                entry.path,
+                Reading {
+                    rate,
+                    total,
+                    idle_timeouts: entry.idle_timeouts,
+                },
+            );
             for i in 0..2 {
                 self.total[i] += total[i];
                 self.speed[i] += rate[i];
@@ -70,6 +80,16 @@ impl Usage {
         let reading = self.reading(path);
         (reading.rate, reading.total)
     }
+    pub(super) fn idle_apps(&self) -> Vec<(&Path, u64)> {
+        let mut rows: Vec<_> = self
+            .readings
+            .iter()
+            .filter(|(_, r)| r.idle_timeouts > 0)
+            .map(|(path, r)| (path.as_path(), r.idle_timeouts))
+            .collect();
+        rows.sort_unstable_by_key(|row| (std::cmp::Reverse(row.1), row.0));
+        rows
+    }
     pub(super) fn idle(&mut self) {
         self.active_tcp = 0;
         self.active_udp = 0;
@@ -94,11 +114,13 @@ mod tests {
             apps: vec![
                 Traffic {
                     path: "a".into(),
+                    idle_timeouts: 7,
                     rx,
                     tx,
                 },
                 Traffic {
                     path: "b".into(),
+                    idle_timeouts: 0,
                     rx: 1,
                     tx: 2,
                 },
@@ -110,6 +132,7 @@ mod tests {
         assert_eq!(u.for_app(Path::new("a")), ([20., 5.], [72, 20]));
         assert_eq!(u.total, [73, 22]);
         assert_eq!(u.speed, [20., 5.]);
+        assert_eq!(u.idle_apps(), [(Path::new("a"), 7)]);
         u.idle();
         assert_eq!(u.total, [73, 22]);
         assert_eq!(u.speed, [0.; 2]);

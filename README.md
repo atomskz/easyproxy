@@ -80,7 +80,7 @@ To change the executable or matching method, open the app's **…** menu, select
 
 When you disable a rule, easyproxy closes its proxy tunnels. If you turn the rule back on during the same session, easyproxy closes matching direct TCP connections it tracked when they next send traffic. Apps that retry automatically reconnect through the proxy. This can briefly interrupt calls or downloads. If an app does not retry, reload the page or reconnect in the app. UDP uses the current rules on the next outgoing packet.
 
-Connections already open when you first start routing, connections that easyproxy can no longer identify and addresses excluded by your filters keep their direct route. Loopback traffic, unsupported packets and packets with unknown owners bypass the proxy. Open **Details** to check for unknown owners, blocked UDP packets and routing errors.
+Connections already open when you first start routing, connections that easyproxy can no longer identify and addresses excluded by your filters keep their direct route. Loopback traffic and unsupported packets bypass the proxy. Packets with unknown owners can go directly. Open **Details** to check for unknown owners, blocked UDP packets, TCP idle timeouts and routing errors.
 
 easyproxy supports up to **256 simultaneous proxied TCP connections** and **256 SOCKS5 UDP sessions** across all selected apps. Each UDP session represents one local and remote address and port pair. Each uses a separate SOCKS5 association. Your proxy may have lower limits.
 
@@ -124,6 +124,17 @@ Each app has its own destination list. For example, Chrome can reach a home rout
 - **Customize the interface** in **Settings**. New profiles default to English. Existing profiles keep their saved language. You can also adjust the scale and switch between light, dark and system themes.
 
 The log keeps the latest 200 entries in memory until you exit easyproxy. Each entry shows local time. Repeated problems of the same kind are grouped over ten seconds. Capacity rejections also count toward routing errors. The log omits addresses, executable paths, proxy credentials and packet contents.
+
+### Session statistics
+
+Open **Details → Statistics** to see how many TCP tunnels and UDP associations opened, along with packet totals and the reasons for any errors. The TCP opening percentage includes pending attempts in the denominator. A tunnel can still encounter errors after opening.
+
+- **TCP idle timeouts** count tunnels closed after five minutes without data transfer. The event log and statistics retain these counts separately from routing errors. Per-app totals appear only in the desktop window. Connection setup and TCP opening timeouts still count as errors.
+- **Unknown owner** covers outgoing traffic across the system. Unresolved traffic can go directly. A missed owner lookup can also correspond to a verified stale SYN that was discarded. This warning alone cannot identify the application or confirm a direct connection.
+- **Copy report** copies aggregate totals and changes for the last 48 observed session hours in the current interface language. The first hour starts with routing. The last hour can be partial. The report omits application names, process IDs, addresses, paths, credentials and packet contents.
+- Copy the report before the next session or before exiting. Clearing the log leaves the report intact. No report is saved automatically.
+
+Version 0.2.2 uses IPC 14. If you use the optional Windows service, update it from **Settings** before starting routing.
 
 ### UDP socket ownership
 

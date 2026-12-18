@@ -5,9 +5,10 @@ use super::{
     route::{self, Rules},
 };
 use super::{
+    diagnostics::{self, Cause},
     identity::{self, Binding, Owners},
     packet_io::{Listener, SNIFF, open},
-    tasks::{Active, Queue, Receiver, Sessions},
+    tasks::{Active, Queue, QueueError, Receiver, Sessions},
 };
 use crate::tunnel::Mode;
 use crate::{flow::Flow, socks::Association, udp_packet};
@@ -29,6 +30,9 @@ const IDLE: Duration = Duration::from_secs(120);
 #[derive(Default)]
 pub struct Counters {
     pub(super) active: Active,
+    pub(super) causes: diagnostics::Counters,
+    pub(super) attempts: AtomicU64,
+    pub(super) lookups: AtomicU64,
     pub(crate) direct: AtomicU64,
     pub(crate) blocked: AtomicU64,
     pub(crate) proxy: AtomicU64,
@@ -51,7 +55,8 @@ impl Counters {
             self.blocked.load(Relaxed),
         )
     }
-    fn error(&self, e: impl ToString) {
+    fn error(&self, e: io::Error) {
+        self.causes.record(Cause::classify(&e));
         self.errors.fetch_add(1, Relaxed);
         self.first_error
             .lock()
@@ -82,9 +87,8 @@ impl Counters {
         result
     }
     pub fn clean(&self) -> bool {
-        self.errors.load(Relaxed) == 0
-            && self.unknown.load(Relaxed) == 0
-            && self.stale.load(Relaxed) == 0
+        let (unknown, errors, _) = self.health();
+        errors == 0 && unknown == 0
     }
     pub fn failed_closed(&self) -> bool {
         self.errors.load(Relaxed) == 1
@@ -209,14 +213,16 @@ impl DatagramRelay {
     fn connect(&self) -> io::Result<(Association, Option<Listener>)> {
         let ctx = &self.ctx;
         identity::check_target(&ctx.rules)?;
-        let assoc =
-            Association::open_with(ctx.rules.server, ctx.rules.auth.as_ref()).map_err(|e| {
+        ctx.stats.attempts.fetch_add(1, Relaxed);
+        let assoc = Association::open_with(ctx.rules.server, ctx.rules.auth.as_ref())
+            .map_err(|e| {
                 if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
                     ctx.stats.proxy_timeouts.fetch_add(1, Relaxed);
                     return io::Error::new(ErrorKind::TimedOut, "SOCKS5 handshake timed out");
                 }
                 e
-            })?;
+            })
+            .map_err(Cause::handshake)?;
         ctx.stats.opens.fetch_add(1, Relaxed);
         let witness = ctx
             .audit
@@ -239,6 +245,7 @@ impl DatagramRelay {
             };
             let (src, body) = crate::socks::unpack(&buf[..n])?;
             if src != self.flow.remote || !self.valid() {
+                self.ctx.stats.causes.record(Cause::Stale);
                 self.ctx.stats.stale.fetch_add(1, Relaxed);
                 return Ok(false);
             }
@@ -307,7 +314,7 @@ impl DatagramRelay {
                     match control.try_read(&mut [0]) {
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
-                        Ok(0) => return Err(io::Error::new(ErrorKind::ConnectionAborted, "UDP control channel closed")),
+                        Ok(0) => return Err(Cause::ControlClosed.tag(io::Error::new(ErrorKind::ConnectionAborted, "UDP control channel closed"))),
                         Ok(_) => return Err(io::Error::other("unexpected bytes on SOCKS5 control channel")),
                     }
                 }
@@ -433,9 +440,11 @@ impl Router {
             .is_some_and(|s| s.alive.load(Relaxed) && owners.valid(flow, &s.binding));
         if !reuse {
             self.sessions.remove(&flow);
+            self.ctx.stats.lookups.fetch_add(1, Relaxed);
             let binding = match owners.resolve(flow, &self.ctx.rules) {
                 Ok(b) => b,
-                Err(reason) => {
+                Err(identity::LookupFailure { cause, reason }) => {
+                    self.ctx.stats.causes.record(cause);
                     if self.ctx.stats.unknown.fetch_add(1, Relaxed) < 8 {
                         let label = if self.ctx.audit.is_some() {
                             format!("{} -> {} {reason}", flow.local.port(), flow.remote)
@@ -459,15 +468,18 @@ impl Router {
             }
             if self.workers.full()? {
                 self.ctx.stats.limited.fetch_add(1, Relaxed);
-                return Err(io::Error::other("UDP session limit reached"));
+                return Err(Cause::Capacity.tag(io::Error::other("UDP session limit reached")));
             }
             let session = Session::start(&mut self.workers, self.ctx.clone(), addr, flow, binding);
             self.sessions.insert(flow, session);
         }
-        self.sessions[&flow]
-            .tx
-            .push(payload)
-            .map_err(|_| io::Error::other("UDP queue full or closed"))
+        self.sessions[&flow].tx.push(payload).map_err(|error| {
+            let cause = match error {
+                QueueError::Full(()) => Cause::QueueFull,
+                QueueError::Closed(()) => Cause::QueueClosed,
+            };
+            cause.tag(io::Error::other("UDP queue full or closed"))
+        })
     }
 }
 

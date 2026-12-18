@@ -1,7 +1,8 @@
 use super::*;
+use crate::diagnostics::Report;
 
 impl Window {
-    pub(super) fn routing_info(&mut self, ui: &mut Ui, p: Colors, mut help: bool) {
+    pub(super) fn routing_info(&mut self, ui: &mut Ui, p: Colors, dialog: Dialog) {
         let english = self.config.prefs.english;
         let tr = translator(english);
         let start = ui.cursor().top();
@@ -23,22 +24,36 @@ impl Window {
             );
         });
 
-        let d = stats.diagnostics;
+        let d = &stats.diagnostics;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.;
-            for (label, value) in [
-                (tr("Ошибки перенаправления", "Routing errors"), d.errors()),
+            for (label, value, warn) in [
+                (
+                    tr("Ошибки перенаправления", "Routing errors"),
+                    d.routing_errors(),
+                    true,
+                ),
+                (
+                    tr("Таймауты простоя TCP", "TCP idle timeouts"),
+                    d.idle_timeouts(),
+                    false,
+                ),
                 (
                     tr("Заблокировано UDP-пакетов", "Blocked UDP packets"),
                     d.blocked,
+                    true,
                 ),
-                (tr("Владелец не определён", "Unknown owner"), d.unknown),
+                (
+                    tr("Владелец не определён", "Unknown owner"),
+                    d.unknown,
+                    true,
+                ),
             ] {
                 ui.horizontal(|ui| {
                     ui.colored_label(p.sub, label);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.colored_label(
-                            if value > 0 { p.warn } else { p.text },
+                            if warn && value > 0 { p.warn } else { p.text },
                             RichText::new(value.to_string()).font(strong(14.)),
                         );
                     });
@@ -60,21 +75,28 @@ impl Window {
             ui.spacing_mut().item_spacing.x = 5.;
             ui.spacing_mut().button_padding.x = 8.;
             if ui
-                .selectable_value(&mut help, false, tr("Журнал событий", "Event log"))
-                .changed()
+                .selectable_label(
+                    matches!(dialog, Dialog::Info),
+                    tr("Журнал событий", "Event log"),
+                )
+                .clicked()
             {
                 self.dialog = Some(Dialog::Info);
             }
             if ui
-                .selectable_value(&mut help, true, tr("Справка", "Help"))
-                .changed()
+                .selectable_label(
+                    matches!(dialog, Dialog::Diagnostics),
+                    tr("Статистика", "Statistics"),
+                )
+                .clicked()
+            {
+                self.dialog = Some(Dialog::Diagnostics);
+            }
+            if ui
+                .selectable_label(matches!(dialog, Dialog::Help), tr("Справка", "Help"))
+                .clicked()
             {
                 self.dialog = Some(Dialog::Help);
-            }
-            if !help {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.log_actions(ui, english);
-                });
             }
         });
         // Leave space for the title, modal padding and window margins.
@@ -90,7 +112,11 @@ impl Window {
                     .auto_shrink([false, false])
                     .min_scrolled_height(height)
                     .max_height(height);
-                if help {
+                if matches!(dialog, Dialog::Diagnostics) {
+                    panel
+                        .id_salt("diagnostics")
+                        .show(ui, |ui| self.diagnostic_rows(ui, p, tr));
+                } else if matches!(dialog, Dialog::Help) {
                     panel
                         .id_salt("routing-help")
                         .show(ui, |ui| self.routing_help(ui, p, tr));
@@ -147,13 +173,84 @@ impl Window {
         );
     }
 
-    fn log_actions(&mut self, ui: &mut Ui, english: bool) {
+    fn report(&self) -> Report {
+        Report::new(
+            &self.usage,
+            &duration(self.elapsed),
+            self.config.prefs.english,
+        )
+    }
+
+    fn diagnostic_rows(&self, ui: &mut Ui, p: Colors, tr: Translate) {
+        let apps = self.usage.idle_apps();
+        if !apps.is_empty() {
+            ui.label(
+                RichText::new(tr(
+                    "TCP · Таймауты простоя по приложениям",
+                    "TCP · Idle timeouts by app",
+                ))
+                .font(strong(14.))
+                .color(p.accent),
+            );
+            for (path, count) in apps {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(count.to_string()).font(strong(14.)));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(system::name(path)).truncate())
+                                .on_hover_text(path.display().to_string());
+                        });
+                    });
+                });
+            }
+            ui.colored_label(p.sub, tr(
+                "Туннель закрывается после 5 минут без передачи данных. Имена приложений в отчёт не входят.",
+                "Tunnels close after 5 minutes without data transfer. The report omits app names.",
+            ));
+            ui.separator();
+        }
+        let report = self.report();
+        for (i, section) in report.0.iter().enumerate() {
+            if i != 0 {
+                ui.add_space(6.);
+                ui.separator();
+            }
+            ui.label(
+                RichText::new(section.title)
+                    .font(strong(14.))
+                    .color(p.accent),
+            );
+            for (name, value) in &section.rows {
+                ui.horizontal(|ui| {
+                    ui.label(*name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(value)
+                                .color(if value == "0" { p.sub } else { p.text })
+                                .font(strong(14.)),
+                        );
+                    });
+                });
+            }
+        }
+        ui.separator();
+        ui.label(tr(
+            "Попытки TCP включают ещё не завершённые подключения. Ошибки могут возникать и после открытия туннеля. Поиск владельцев учитывает исходящий трафик всей системы.",
+            "TCP attempts include pending connections. Errors can occur after a tunnel opens. Owner lookups cover outbound traffic across the system.",
+        ));
+    }
+
+    pub(super) fn session_actions(&mut self, ui: &mut Ui, report: bool) {
+        let english = self.config.prefs.english;
         let tr = translator(english);
-        let enabled = !self.journal.entries().is_empty();
-        let id = ui.id().with("log-copied");
-        if ui
-            .add_enabled(enabled, Button::new(tr("Очистить", "Clear")))
-            .clicked()
+        ui.spacing_mut().item_spacing.x = 5.;
+        ui.spacing_mut().button_padding.x = 8.;
+        let enabled = report || !self.journal.entries().is_empty();
+        let id = ui.id().with(("session-copied", report));
+        if !report
+            && ui
+                .add_enabled(enabled, Button::new(tr("Очистить", "Clear")))
+                .clicked()
         {
             self.journal.clear();
             ui.data_mut(|data| data.remove::<f64>(id));
@@ -162,17 +259,37 @@ impl Window {
         let copied = ui.data(|data| data.get_temp::<f64>(id).is_some_and(|until| now < until));
         let label = if copied {
             tr("Скопировано", "Copied")
+        } else if report {
+            tr("Копировать отчёт", "Copy report")
         } else {
             tr("Копировать", "Copy")
         };
-        let button = Button::new(label).min_size(vec2(if english { 68. } else { 107. }, 0.));
+        let width = match (report, english) {
+            (true, true) => 104.,
+            (true, false) => 146.,
+            (false, true) => 68.,
+            (false, false) => 107.,
+        };
+        let button = Button::new(label).min_size(vec2(width, 0.));
         if ui.add_enabled(enabled, button).clicked() {
-            ui.ctx().copy_text(self.journal.copy_text(english));
+            ui.ctx().copy_text(if report {
+                self.report().copy_text(&self.usage.history, english)
+            } else {
+                self.journal.copy_text(english)
+            });
             ui.data_mut(|data| data.insert_temp(id, now + 1.5));
         }
     }
 
     fn routing_help(&self, ui: &mut Ui, p: Colors, tr: Translate) {
+        ui.label(tr(
+            "После 5 минут без передачи данных easyproxy закрывает TCP-туннель. Таймауты простоя указаны отдельно от ошибок перенаправления и остаются в журнале.",
+            "easyproxy closes a TCP tunnel after 5 minutes without data transfer. Idle timeouts appear separately from routing errors and stay in the event log.",
+        ));
+        ui.label(tr(
+            "В разделе «Статистика» можно скопировать отчёт до начала следующего сеанса или выхода из easyproxy. В отчёт не входят адреса и имена приложений.",
+            "Use Statistics to copy the session report before starting a new session or exiting easyproxy. The report omits addresses and app names.",
+        ));
         ui.label(tr(
             "Счётчики активности показывают открытые соединения и сессии через прокси. Отказы по лимиту входят в число ошибок.",
             "Active counts include only established proxy connections and sessions. Routing errors include capacity rejections.",
@@ -193,8 +310,8 @@ impl Window {
             ui.colored_label(
                 p.warn,
                 tr(
-                    "Пакеты с неизвестным владельцем идут напрямую.",
-                    "Packets with unknown owners go direct.",
+                    "Проверяются соединения всей системы. Если владелец неизвестен, трафик может идти напрямую. Подтверждённые устаревшие SYN отбрасываются.",
+                    "Owner checks cover the whole system. Traffic with unknown owners may go direct. Verified stale SYNs are discarded.",
                 ),
             );
         }

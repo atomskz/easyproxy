@@ -1,10 +1,13 @@
 use super::{
     Address, Owner,
     account::same_user,
+    diagnostics::Cause,
     lookup,
     route::{Grant, Rules},
 };
 use crate::flow::Flow;
+#[cfg(test)]
+mod direct_tests;
 pub(super) mod review;
 use std::sync::Arc;
 use std::{
@@ -158,11 +161,23 @@ fn owner_rows(local: SocketAddr, kind: Table, data: &[u32]) -> io::Result<Vec<u3
     Ok(result)
 }
 
+#[derive(Debug)]
+pub(super) struct LookupFailure {
+    pub cause: Cause,
+    pub reason: &'static str,
+}
+
+impl LookupFailure {
+    fn new(cause: Cause, reason: &'static str) -> Self {
+        Self { cause, reason }
+    }
+}
+
 fn matches_target(
     owner: &Owner,
     selected: &Rules,
     flow: Flow,
-) -> Result<Option<Arc<Grant>>, &'static str> {
+) -> Result<Option<Arc<Grant>>, LookupFailure> {
     let pid = owner.pid;
     let Some(grant) = selected.grant_for(&owner.path, flow.remote.ip()) else {
         return Ok(None);
@@ -175,8 +190,15 @@ fn matches_target(
     {
         return Ok(None);
     }
-    if lookup(pid).ok_or("process exited")?.created != owner.created {
-        return Err("process changed");
+    if lookup(pid)
+        .ok_or(LookupFailure::new(
+            Cause::ProcessUnavailable,
+            "process exited",
+        ))?
+        .created
+        != owner.created
+    {
+        return Err(LookupFailure::new(Cause::ProcessChanged, "process changed"));
     }
     Ok(Some(grant))
 }
@@ -186,17 +208,15 @@ pub(super) enum TcpTarget {
     Direct(DirectOwner),
 }
 
-pub(super) enum TcpLookupError {
-    MissingSyn,
-    Other(&'static str),
-}
-
 pub(super) fn tcp_target(
     pid: u32,
     selected: &Rules,
     flow: Flow,
-) -> Result<TcpTarget, &'static str> {
-    let owner = lookup(pid).ok_or("process no longer available")?;
+) -> Result<TcpTarget, LookupFailure> {
+    let owner = lookup(pid).ok_or(LookupFailure::new(
+        Cause::ProcessUnavailable,
+        "process no longer available",
+    ))?;
     let checked = selected.last_resume.load(Ordering::Acquire);
     Ok(match matches_target(&owner, selected, flow)? {
         Some(grant) => TcpTarget::Proxy(grant),
@@ -275,8 +295,7 @@ impl TcpOwners {
         flow: Flow,
         timestamp: i64,
         selected: &Rules,
-    ) -> Result<TcpTarget, TcpLookupError> {
-        use TcpLookupError::{MissingSyn, Other};
+    ) -> Result<TcpTarget, LookupFailure> {
         let start = Instant::now();
         let kind = Table::Tcp(flow.remote, MIB_TCP_STATE_SYN_SENT);
         let ipv4 = flow.local.is_ipv4();
@@ -292,21 +311,31 @@ impl TcpOwners {
                 // SAFETY: WinDivert timestamps use QPC. Failure leaves reuse disabled.
                 let timed = unsafe { QueryPerformanceCounter(&mut before) } != 0;
                 query_table(flow.local, kind, &mut self.data)
-                    .map_err(|_| Other("TCP table unavailable"))?;
+                    .map_err(|_| LookupFailure::new(Cause::OwnerTable, "TCP table unavailable"))?;
                 if timed {
                     self.sampled = Some((when, before, ipv4));
                 }
             }
             let rows = owner_rows(flow.local, kind, &self.data)
-                .map_err(|_| Other("TCP table unavailable"))?;
+                .map_err(|_| LookupFailure::new(Cause::OwnerTable, "TCP table unavailable"))?;
             match rows.as_slice() {
-                [pid] => return tcp_target(*pid, selected, flow).map_err(Other),
+                [pid] => return tcp_target(*pid, selected, flow),
                 _ if reuse => reuse = false,
                 [] if start.elapsed() < Duration::from_millis(5) => {
                     std::thread::sleep(Duration::from_millis(1))
                 }
-                [] => return Err(MissingSyn),
-                _ => return Err(Other("ambiguous TCP owner")),
+                [] => {
+                    return Err(LookupFailure::new(
+                        Cause::OwnerMissing,
+                        "no SYN_SENT row for TCP flow",
+                    ));
+                }
+                _ => {
+                    return Err(LookupFailure::new(
+                        Cause::OwnerAmbiguous,
+                        "ambiguous TCP owner",
+                    ));
+                }
             }
         }
     }
@@ -551,7 +580,7 @@ impl Owners {
         Some(owner)
     }
 
-    pub(super) fn resolve(&self, flow: Flow, selected: &Rules) -> Result<Binding, &'static str> {
+    pub(super) fn resolve(&self, flow: Flow, selected: &Rules) -> Result<Binding, LookupFailure> {
         let start = Instant::now();
         let port = flow.local.port();
         let mut ports = self.ports.lock().unwrap();
@@ -566,26 +595,41 @@ impl Owners {
         let generation = ports.get(&port).map_or(0, |p| p.generation);
         let event = hint(&ports);
         drop(ports);
-        let rows = table(flow.local, Table::Udp).map_err(|_| "UDP table unavailable")?;
+        let rows = table(flow.local, Table::Udp)
+            .map_err(|_| LookupFailure::new(Cause::OwnerTable, "UDP table unavailable"))?;
         let mut rechecked = None;
         let pid = match (event, rows.as_slice()) {
             (Some(hint), [only]) if hint.pid == *only => hint.pid,
             (Some(hint), []) => hint.pid, // dual-stack socket may be listed under IPv6
             (None, [pid]) => *pid,
-            (None, []) => return Err("no table row or socket event"),
+            (None, []) => {
+                return Err(LookupFailure::new(
+                    Cause::OwnerMissing,
+                    "no table row or socket event",
+                ));
+            }
             (Some(hint), [only]) => {
                 rechecked = self.recheck_system(flow, generation, hint, *only);
                 if rechecked.is_none() {
-                    return Err("UDP table differs from socket PID");
+                    return Err(LookupFailure::new(
+                        Cause::OwnerMismatch,
+                        "UDP table differs from socket PID",
+                    ));
                 }
                 *only
             }
-            _ => return Err("multiple UDP bindings"),
+            _ => {
+                return Err(LookupFailure::new(
+                    Cause::OwnerAmbiguous,
+                    "multiple UDP bindings",
+                ));
+            }
         };
         let socket_event = event.is_some() && rechecked.is_none();
-        let owner = rechecked
-            .or_else(|| lookup(pid))
-            .ok_or("process no longer available")?;
+        let owner = rechecked.or_else(|| lookup(pid)).ok_or(LookupFailure::new(
+            Cause::ProcessUnavailable,
+            "process no longer available",
+        ))?;
         let grant = matches_target(&owner, selected, flow)?;
         let binding = Binding {
             pid,
@@ -595,10 +639,16 @@ impl Owners {
             socket_event,
         };
         if !self.valid(flow, &binding) {
-            return Err("socket generation changed");
+            return Err(LookupFailure::new(
+                Cause::SocketChanged,
+                "socket generation changed",
+            ));
         }
         if start.elapsed() > Duration::from_millis(20) {
-            return Err("lookup exceeded 20 ms");
+            return Err(LookupFailure::new(
+                Cause::LookupTimeout,
+                "lookup exceeded 20 ms",
+            ));
         }
         if binding.grant.is_none() && rows.len() == 1 {
             self.mark_direct(flow, &binding);

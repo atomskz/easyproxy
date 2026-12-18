@@ -459,7 +459,7 @@ impl Window {
                 ),
                 p.warn,
             )
-        } else if self.usage.diagnostics.errors() > 0 {
+        } else if self.usage.diagnostics.routing_errors() > 0 {
             (
                 tr("Возникли ошибки перенаправления", "Routing errors detected"),
                 p.warn,

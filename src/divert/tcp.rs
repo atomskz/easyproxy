@@ -1,11 +1,12 @@
 //! Start tunnels only on the opening SYN. A restored rule can close a known
 //! direct socket locally so the application can retry through a new tunnel.
 mod stack;
+use super::diagnostics::{Cause, Counters};
+use super::identity::review;
 use super::route::{self, Rules};
 use super::tasks::{Active, Queue, QueueError, Receiver, Sessions};
 use super::{
     Address, Api, Handle, identity,
-    identity::review,
     packet_io::{Listener, SNIFF, open},
 };
 use crate::{
@@ -63,9 +64,13 @@ pub(crate) fn parse(raw: &[u8]) -> Option<(Flow, TcpPacket<&[u8]>)> {
 #[derive(Default)]
 pub struct Stats {
     pub(super) active: Active,
+    pub(super) causes: Counters,
+    pub(super) stale_syn_dropped: AtomicU64,
+    pub(super) stale_syn_repeats: AtomicU64,
     pub direct: AtomicU64,
     pub selected: AtomicU64,
     pub tunnels: AtomicU64,
+    pub(super) app_resets: AtomicU64,
     pub unknown: AtomicU64,
     pub errors: AtomicU64,
     pub refused: AtomicU64,
@@ -76,7 +81,8 @@ impl Stats {
     pub(super) fn health(&self) -> (u64, u64) {
         (self.unknown.load(Relaxed), self.errors.load(Relaxed))
     }
-    fn error(&self, msg: impl ToString) {
+    fn error(&self, msg: io::Error) {
+        self.causes.record(Cause::classify(&msg));
         self.errors.fetch_add(1, Relaxed);
         self.first
             .lock()
@@ -84,7 +90,7 @@ impl Stats {
             .get_or_insert_with(|| msg.to_string());
     }
     pub fn clean(&self) -> bool {
-        self.errors.load(Relaxed) == 0 && self.unknown.load(Relaxed) == 0
+        self.health() == (0, 0)
     }
     pub fn summary(&self) -> String {
         let n = |c: &AtomicU64| c.load(Relaxed);
@@ -152,7 +158,7 @@ impl Context {
 
     fn connect(&self, flow: Flow) -> io::Result<(std::net::TcpStream, Vec<u8>, Option<Listener>)> {
         identity::check_target(&self.rules)?;
-        let mut socket = tunnel::dial(self.rules.server)?;
+        let mut socket = tunnel::dial(self.rules.server).map_err(|e| Cause::ProxyDial.tag(e))?;
         let witness = self.witness(socket.local_addr()?, flow)?;
         let prefix = tunnel::establish_with(
             &mut socket,
@@ -166,6 +172,13 @@ impl Context {
                 io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
             ) {
                 self.stats.refused.fetch_add(1, Relaxed);
+            }
+        })
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::ConnectionRefused {
+                Cause::Refused.tag(e)
+            } else {
+                Cause::handshake(e)
             }
         })?;
         Ok((socket, prefix, witness))
@@ -212,6 +225,9 @@ impl Context {
             .await
         {
             stack.abort(&mut deliver)?;
+            if Cause::classify(&e) == Cause::Idle {
+                grant.meter.idle_timeouts.fetch_add(1, Relaxed);
+            }
             return Err(e);
         }
         Ok(())
@@ -223,7 +239,6 @@ struct Entry {
     tx: Option<Queue>,
     closed: Arc<std::sync::OnceLock<Instant>>,
 }
-
 struct Direct {
     seq: i32,
     expires: Instant,
@@ -249,6 +264,26 @@ impl Discarded {
         self.0.remove(&flow);
         false
     }
+}
+#[cfg(test)]
+#[test]
+fn discarded_syn_cache_is_scoped_to_tuple_sequence_epoch_and_lifetime() {
+    let flow = Flow {
+        local: "192.0.2.1:43000".parse().unwrap(),
+        remote: "198.51.100.2:443".parse().unwrap(),
+    };
+    let mut other = flow;
+    other.remote.set_port(80);
+    let mut cache = Discarded::default();
+    cache.remember(flow, 100, 3);
+    assert!(cache.repeat(flow, 100, 3));
+    assert!(!cache.repeat(other, 100, 3));
+    assert!(!cache.repeat(flow, 101, 3));
+    assert!(!cache.repeat(flow, 100, 3));
+    cache.remember(flow, 100, 3);
+    assert!(!cache.repeat(flow, 100, 4));
+    cache.0.insert(flow, (100, 3, Instant::now()));
+    assert!(!cache.repeat(flow, 100, 3));
 }
 
 struct Router {
@@ -295,9 +330,16 @@ impl Router {
             if !syn || seq == entry.seq {
                 if let Some(tx) = &entry.tx {
                     match tx.push(bytes) {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            if tcp.rst() {
+                                self.ctx.stats.app_resets.fetch_add(1, Relaxed);
+                            }
+                            return Ok(());
+                        }
                         Err(QueueError::Full(())) => {
-                            return Err(io::Error::other("TCP input queue full"));
+                            return Err(
+                                Cause::QueueFull.tag(io::Error::other("TCP input queue full"))
+                            );
                         }
                         Err(QueueError::Closed(())) => {
                             entry.closed.get_or_init(Instant::now);
@@ -352,6 +394,7 @@ impl Router {
             .epoch
             .load(std::sync::atomic::Ordering::Acquire);
         if self.discarded.repeat(flow, seq, epoch) {
+            counters.stale_syn_repeats.fetch_add(1, Relaxed);
             return Ok(());
         }
         let grant = match self.owners.target(flow, addr.timestamp, &self.ctx.rules) {
@@ -361,23 +404,21 @@ impl Router {
                 remember(Some(owner));
                 return direct();
             }
-            Err(error) => {
-                let reason = match error {
-                    identity::TcpLookupError::MissingSyn => "no SYN_SENT row for TCP flow",
-                    identity::TcpLookupError::Other(reason) => reason,
-                };
+            Err(identity::LookupFailure { cause, reason }) => {
+                counters.causes.record(cause);
                 counters.unknown.fetch_add(1, Relaxed);
                 counters
                     .first
                     .lock()
                     .unwrap()
                     .get_or_insert_with(|| reason.to_string());
-                if matches!(error, identity::TcpLookupError::MissingSyn)
+                if cause == Cause::OwnerMissing
                     && self
                         .review
                         .stale(&self.ctx.rules, flow, addr.timestamp, epoch)
                 {
                     self.discarded.remember(flow, seq, epoch);
+                    counters.stale_syn_dropped.fetch_add(1, Relaxed);
                     return Ok(());
                 }
                 remember(None);
@@ -388,7 +429,7 @@ impl Router {
         if self.workers.full()? || self.selected.len() >= MAX_TRACKED {
             counters.limited.fetch_add(1, Relaxed);
             self.reject(flow, addr, bytes)?;
-            return Err(io::Error::other("TCP session limit reached"));
+            return Err(Cause::Capacity.tag(io::Error::other("TCP session limit reached")));
         }
         let (tx, rx) = Queue::new(128);
         let ctx = self.ctx.clone();

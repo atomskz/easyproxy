@@ -1,7 +1,11 @@
 //! Desktop-only, bounded history. Never retain arbitrary error text, rule
 //! paths, proxy endpoints or credentials in the shareable event log.
 use super::{lang::translator, system};
-use easyproxy::{divert::route::Diagnostics, ipc::service::Action, tunnel::Mode};
+use easyproxy::{
+    divert::{diagnostics::Cause, route::Diagnostics},
+    ipc::service::Action,
+    tunnel::Mode,
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -12,12 +16,9 @@ const GROUP_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Problem {
-    Tcp,
-    Udp,
-    TcpLimit,
-    UdpLimit,
+    Tcp(Cause),
+    Udp(Cause),
     Blocked,
-    Unknown,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +50,9 @@ pub(super) enum Event {
 
 impl Event {
     pub fn warning(self) -> bool {
+        if matches!(self, Self::Problem(Problem::Tcp(Cause::Idle), _)) {
+            return false;
+        }
         matches!(
             self,
             Self::StartFailed
@@ -130,15 +134,12 @@ impl Event {
             ),
             Self::ServiceCancelled => tr("Настройка службы отменена", "Service setup cancelled"),
             Self::Problem(problem, amount) => {
-                let what = match problem {
-                    Problem::Tcp => tr("Ошибки TCP", "TCP errors"),
-                    Problem::Udp => tr("Ошибки UDP", "UDP errors"),
-                    Problem::TcpLimit => tr("Отказы по лимиту TCP", "TCP capacity rejections"),
-                    Problem::UdpLimit => tr("Отказы по лимиту UDP", "UDP capacity rejections"),
-                    Problem::Blocked => tr("Заблокировано UDP-пакетов", "Blocked UDP packets"),
-                    Problem::Unknown => tr("Владелец не определён", "Unknown owner"),
+                let (protocol, label) = match problem {
+                    Problem::Tcp(cause) => ("TCP", crate::diagnostics::label(cause, true, tr)),
+                    Problem::Udp(cause) => ("UDP", crate::diagnostics::label(cause, false, tr)),
+                    Problem::Blocked => ("UDP", tr("Заблокировано", "Blocked")),
                 };
-                return format!("{what} · +{amount}");
+                return format!("{protocol} · {label} · +{amount}");
             }
         }
         .to_owned()
@@ -188,19 +189,19 @@ impl Journal {
         });
     }
 
-    pub fn observe(&mut self, old: Diagnostics, new: Diagnostics) {
-        for (kind, before, after) in [
-            (Problem::Tcp, old.tcp_errors, new.tcp_errors),
-            (Problem::Udp, old.udp_errors, new.udp_errors),
-            (Problem::TcpLimit, old.tcp_limited, new.tcp_limited),
-            (Problem::UdpLimit, old.udp_limited, new.udp_limited),
-            (Problem::Blocked, old.blocked, new.blocked),
-            (Problem::Unknown, old.unknown, new.unknown),
-        ] {
+    pub fn observe(&mut self, old: &Diagnostics, new: &Diagnostics) {
+        let mut delta = |kind, before: u64, after: u64| {
             if after > before {
                 self.record(Event::Problem(kind, after - before));
             }
+        };
+        for &c in Cause::TCP.iter().chain(Cause::TCP_OWNERS) {
+            delta(Problem::Tcp(c), old.tcp[c], new.tcp[c]);
         }
+        for &c in Cause::UDP.iter().chain(Cause::UDP_OWNERS) {
+            delta(Problem::Udp(c), old.udp[c], new.udp[c]);
+        }
+        delta(Problem::Blocked, old.blocked, new.blocked);
     }
 
     pub fn entries(&self) -> &VecDeque<Entry> {
@@ -223,6 +224,20 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tcp_idle_is_informational_among_timeouts() {
+        assert!(!Event::Problem(Problem::Tcp(Cause::Idle), 78).warning());
+        for cause in [
+            Cause::OpeningTimeout,
+            Cause::HandshakeTimeout,
+            Cause::Timeout,
+            Cause::OwnerMissing,
+        ] {
+            assert!(Event::Problem(Problem::Tcp(cause), 1).warning());
+        }
+        assert!(Event::Problem(Problem::Udp(Cause::Timeout), 1).warning());
+    }
 
     #[test]
     fn bounded_history_keeps_the_latest_events_in_order() {
@@ -250,7 +265,7 @@ mod tests {
     fn bursts_are_grouped_by_kind_and_bounded_by_time_and_lifecycle() {
         let mut log = Journal::default();
         let now = Instant::now();
-        let tcp = |n| Event::Problem(Problem::Tcp, n);
+        let tcp = |n| Event::Problem(Problem::Tcp(Cause::Reset), n);
         log.insert(tcp(2), now);
         log.insert(Event::Problem(Problem::Blocked, 4), now);
         log.insert(tcp(5), now + GROUP_INTERVAL / 2);
@@ -263,11 +278,11 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "TCP errors · +7",
-                "Blocked UDP packets · +4",
-                "TCP errors · +3",
+                "TCP · Connection reset · +7",
+                "UDP · Blocked · +4",
+                "TCP · Connection reset · +3",
                 "Rules updated",
-                "TCP errors · +1"
+                "TCP · Connection reset · +1"
             ]
         );
     }

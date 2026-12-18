@@ -2,6 +2,7 @@
 mod check;
 mod config;
 mod desktop;
+mod diagnostics;
 mod journal;
 mod lang;
 mod session;
@@ -62,6 +63,7 @@ enum Dialog {
     Details(usize),
     Filters(usize),
     Info,
+    Diagnostics,
     Help,
     ConfirmHttp,
     Settings,

@@ -1,5 +1,8 @@
 //! One live application list and proxy endpoint for the two packet paths.
-use super::{identity, tcp, udp};
+use super::{
+    diagnostics::{Breakdown, Cause},
+    identity, tcp, udp,
+};
 use crate::filter::{AddressFilter, AppRule};
 use crate::tunnel::Mode;
 use std::{
@@ -24,6 +27,7 @@ pub use selector::{is_name, matches_exe, normalize_selector, overlap, same_exe};
 pub(crate) struct Meter {
     pub rx: AtomicU64,
     pub tx: AtomicU64,
+    pub idle_timeouts: AtomicU64,
 }
 #[derive(Default, Debug)]
 pub(crate) struct Grant {
@@ -54,7 +58,14 @@ pub struct Traffic {
     pub path: PathBuf,
     pub rx: u64,
     pub tx: u64,
+    #[serde(default, skip_serializing_if = "no_timeouts")]
+    pub idle_timeouts: u64,
 }
+
+fn no_timeouts(count: &u64) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostics {
     pub unknown: u64,
@@ -64,8 +75,65 @@ pub struct Diagnostics {
     /// Capacity rejections are also included in the corresponding error totals.
     pub tcp_limited: u64,
     pub udp_limited: u64,
+    pub tcp_attempts: u64,
+    pub tcp_connected: u64,
+    pub tcp_direct: u64,
+    pub tcp_app_resets: u64,
+    pub stale_syn_dropped: u64,
+    pub stale_syn_repeats: u64,
+    pub udp_lookups: u64,
+    pub udp_attempts: u64,
+    pub udp_opened: u64,
+    pub udp_sent: u64,
+    pub udp_replies: u64,
+    pub tcp: Breakdown,
+    pub udp: Breakdown,
 }
 impl Diagnostics {
+    fn sample(tcp: &tcp::Stats, udp: &udp::Counters) -> Self {
+        // Derive session totals from the same sample as the rows. A concurrent
+        // error must not show up twice or move between categories across polls.
+        let t = tcp.causes.snapshot();
+        let u = udp.causes.snapshot();
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let tcp_connected = read(&tcp.tunnels);
+        let udp_opened = read(&udp.opens);
+        Self {
+            unknown: t.sum(Cause::TCP_OWNERS) + u.sum(Cause::UDP_OWNERS),
+            blocked: read(&udp.blocked),
+            tcp_errors: t.sum(Cause::TCP),
+            udp_errors: u.sum(Cause::UDP),
+            tcp_limited: t[Cause::Capacity],
+            udp_limited: u[Cause::Capacity],
+            tcp_attempts: read(&tcp.selected),
+            tcp_connected,
+            tcp_direct: read(&tcp.direct),
+            tcp_app_resets: read(&tcp.app_resets),
+            stale_syn_dropped: read(&tcp.stale_syn_dropped),
+            stale_syn_repeats: read(&tcp.stale_syn_repeats),
+            udp_lookups: read(&udp.lookups),
+            udp_attempts: read(&udp.attempts),
+            udp_opened,
+            udp_sent: read(&udp.proxy),
+            udp_replies: read(&udp.replies),
+            tcp: t,
+            udp: u,
+        }
+    }
+
+    /// The original error totals include timeouts. Split them only for display.
+    pub fn idle_timeouts(&self) -> u64 {
+        self.tcp[Cause::Idle]
+    }
+
+    pub fn tcp_routing_errors(&self) -> u64 {
+        self.tcp_errors.saturating_sub(self.idle_timeouts())
+    }
+
+    pub fn routing_errors(&self) -> u64 {
+        self.tcp_routing_errors() + self.udp_errors
+    }
+
     pub fn errors(&self) -> u64 {
         self.tcp_errors + self.udp_errors
     }
@@ -289,19 +357,10 @@ impl Relay {
         ))
     }
     fn totals(rules: &Rules, tcp: &tcp::Stats, udp: &udp::Counters) -> Snapshot {
-        let (tu, te) = tcp.health();
-        let (uu, ue, blocked) = udp.health();
         Snapshot {
             active_tcp: tcp.active.count(),
             active_udp: udp.active.count(),
-            diagnostics: Diagnostics {
-                unknown: tu + uu,
-                blocked,
-                tcp_errors: te,
-                udp_errors: ue,
-                tcp_limited: tcp.limited.load(Ordering::Relaxed),
-                udp_limited: udp.limited.load(Ordering::Relaxed),
-            },
+            diagnostics: Diagnostics::sample(tcp, udp),
             ..rules.traffic()
         }
     }

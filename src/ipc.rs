@@ -335,6 +335,7 @@ mod tests {
 
     #[test]
     fn samples_preserve_active_and_cumulative_counts() -> io::Result<()> {
+        use crate::divert::diagnostics::Cause;
         let mut snapshot = Snapshot {
             active_tcp: 128,
             active_udp: 256,
@@ -343,6 +344,15 @@ mod tests {
         snapshot.diagnostics.tcp_errors = 3;
         snapshot.diagnostics.udp_errors = 11;
         snapshot.diagnostics.udp_limited = 9;
+        snapshot.diagnostics.tcp[Cause::Idle] = 3;
+        snapshot.diagnostics.udp[Cause::Capacity] = 9;
+        snapshot.diagnostics.udp[Cause::Stale] = 2;
+        snapshot.diagnostics.udp_sent = u64::from(u32::MAX) + 1;
+        snapshot.diagnostics.stale_syn_dropped = 9;
+        snapshot.apps.push(crate::divert::route::Traffic {
+            idle_timeouts: 3,
+            ..Default::default()
+        });
         let mut wire = Vec::new();
         write_frame(
             &mut wire,
@@ -355,6 +365,13 @@ mod tests {
         assert_eq!((sample.active_tcp, sample.active_udp), (128, 256));
         assert_eq!(sample.diagnostics.errors(), 14);
         assert_eq!(sample.diagnostics.udp_limited, 9);
+        assert_eq!(sample.diagnostics.tcp[Cause::Idle], 3);
+        assert_eq!(sample.diagnostics.udp[Cause::Stale], 2);
+        assert_eq!(sample.diagnostics.udp_sent, u64::from(u32::MAX) + 1);
+        assert_eq!(sample.diagnostics.stale_syn_dropped, 9);
+        assert_eq!(sample.diagnostics.idle_timeouts(), 3);
+        assert_eq!(sample.diagnostics.routing_errors(), 11);
+        assert_eq!(sample.apps[0].idle_timeouts, 3);
         Ok(())
     }
 

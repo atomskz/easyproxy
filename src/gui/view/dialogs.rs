@@ -107,7 +107,9 @@ impl Window {
                     Dialog::Add => tr("Добавить приложение", "Add application"),
                     Dialog::Details(_) => tr("Приложение", "Application"),
                     Dialog::Filters(_) => tr("Фильтры адресов", "Address filters"),
-                    Dialog::Info | Dialog::Help => tr("О сеансе", "Session details"),
+                    Dialog::Info | Dialog::Diagnostics | Dialog::Help => {
+                        tr("О сеансе", "Session details")
+                    }
                     Dialog::ConfirmHttp => tr("Только TCP", "TCP only"),
                     Dialog::Settings => tr("Настройки", "Settings"),
                     Dialog::Auth => tr("Вход на прокси", "Proxy login"),
@@ -116,6 +118,9 @@ impl Window {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if close_button(ui, p, tr("Закрыть", "Close")).clicked() {
                         self.dialog = None;
+                    }
+                    if matches!(dialog, Dialog::Info | Dialog::Diagnostics) {
+                        self.session_actions(ui, matches!(dialog, Dialog::Diagnostics));
                     }
                 });
             },
@@ -141,8 +146,7 @@ impl Window {
             Dialog::ConfirmHttp => self.confirm_http(ui),
             Dialog::Add => self.choose_application(ui, p),
             Dialog::Details(i) => self.application_details(ui, p, i),
-            Dialog::Info => self.routing_info(ui, p, false),
-            Dialog::Help => self.routing_info(ui, p, true),
+            Dialog::Info | Dialog::Diagnostics | Dialog::Help => self.routing_info(ui, p, dialog),
         }
     }
 

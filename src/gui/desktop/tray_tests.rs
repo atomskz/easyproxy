@@ -50,8 +50,13 @@ fn tray_labels_colors_and_stale_commands() {
     app.config.apps[0].enabled = false;
     assert!(app.routing_action().is_none());
     app.state = State::Running;
+    let paused = app.tray_status(false);
+    assert_eq!(paused.tip(), "Все правила выключены");
+    assert_eq!(app.tray_status(true).tip(), "All rules are off");
+    assert_eq!(paused.action, Some(RoutingAction::Stop));
     app.config.apps[0].enabled = true;
     let active = app.tray_status(false);
+    assert_ne!(paused.color(), active.color());
     assert_eq!(active.menu_label(), "Выключить перенаправление");
     assert_eq!(app.tray_status(true).menu_label(), "Disable routing");
     app.state = State::Waiting;

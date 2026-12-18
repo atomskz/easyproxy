@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             first.filter.bypass_private = true;
             first.filter.addresses.push("2001:db8::/32".parse()?);
             let session = Controller::spawn(
-                Command::Start(Mode::Socks5, endpoint, vec![first], Some(locked)),
+                Command::Start(Mode::Socks5, endpoint, vec![first.clone()], Some(locked)),
                 test == "--with-service",
             );
             let next = || -> Result<Event, Box<dyn std::error::Error>> {
@@ -149,6 +149,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             session.commands.send(Command::Update(vec![]))?;
             assert!(matches!(response()?, Event::Applied(s) if s.apps.len() == 1));
+            session.commands.send(Command::Update(vec![first]))?;
+            assert!(
+                matches!(response()?, Event::Applied(s) if s.apps.len() == 1 && s.apps[0].path == paths[0])
+            );
             session.commands.send(Command::Update(vec![
                 PathBuf::from("a".repeat(512 * 1024)).into(),
             ]))?;

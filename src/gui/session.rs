@@ -181,8 +181,11 @@ impl Window {
     }
 
     fn sample(&mut self, snapshot: Snapshot) {
+        self.usage
+            .history
+            .observe(self.elapsed, &self.usage.diagnostics, &snapshot.diagnostics);
         self.journal
-            .observe(self.usage.diagnostics, snapshot.diagnostics);
+            .observe(&self.usage.diagnostics, &snapshot.diagnostics);
         self.usage.sample(snapshot, Instant::now());
     }
 
@@ -222,6 +225,7 @@ impl Window {
                 Event::Applied(s) => {
                     if self.state == State::Starting {
                         self.usage = Usage::default();
+                        self.usage.mode = Some(self.config.mode);
                         self.started = Some(Instant::now());
                         self.elapsed = Duration::ZERO;
                         self.journal.record(LogEvent::Started);
@@ -326,7 +330,7 @@ mod tests {
     #[test]
     fn session_diagnostics_are_deltas_and_never_copy_worker_messages() {
         use crate::{Config, Controller};
-        use easyproxy::divert::route::Diagnostics;
+        use easyproxy::divert::{diagnostics::Cause, route::Diagnostics};
         let mut app = Window::new(Config::default(), false);
         app.journal.clear();
         let (commands, _rx) = mpsc::channel();
@@ -344,23 +348,30 @@ mod tests {
                 udp_errors: 3,
                 tcp_limited: 1,
                 udp_limited: 2,
+                ..Default::default()
             },
             ..Default::default()
         };
+        s.diagnostics.tcp[Cause::Capacity] = 1;
+        s.diagnostics.tcp[Cause::Idle] = 1;
+        s.diagnostics.udp[Cause::Capacity] = 2;
+        s.diagnostics.udp[Cause::Stale] = 1;
+        s.diagnostics.udp[Cause::OwnerMissing] = 5;
         tx.send(Event::Applied(s.clone())).unwrap();
         tx.send(Event::Sample(s.clone())).unwrap();
         app.poll_routing();
         let text = app.journal.copy_text(true);
         assert_eq!(text.lines().count(), 7);
-        assert!(text.contains("TCP errors · +2"));
-        assert!(text.contains("UDP capacity rejections · +2"));
-        assert!(text.contains("Unknown owner · +5"));
+        assert!(text.contains("TCP · Idle timeout · +1"));
+        assert!(text.contains("UDP · Capacity limit · +2"));
+        assert!(text.contains("UDP · No owner record · +5"));
         assert_eq!((app.usage.active_tcp, app.usage.active_udp), (6, 9));
         app.journal.clear();
         tx.send(Event::Sample(s.clone())).unwrap();
         app.poll_routing();
         assert!(app.journal.entries().is_empty());
         s.diagnostics.udp_errors += 1;
+        s.diagnostics.udp[Cause::Stale] += 1;
         s.active_tcp = 4;
         tx.send(Event::Sample(s.clone())).unwrap();
         tx.send(Event::Rejected("secret-proxy.example.org".into()))
@@ -368,7 +379,11 @@ mod tests {
         app.poll_routing();
         assert_eq!((app.usage.active_tcp, app.usage.active_udp), (4, 9));
         assert_eq!(app.journal.entries().len(), 2);
-        assert!(app.journal.copy_text(false).contains("Ошибки UDP · +1"));
+        assert!(
+            app.journal
+                .copy_text(false)
+                .contains("UDP · Устаревший ответ · +1")
+        );
         tx.send(Event::Failed("secret-user:secret-password".into()))
             .unwrap();
         app.poll_routing();
@@ -388,7 +403,7 @@ mod tests {
         app.poll_routing();
         let text = app.journal.copy_text(true);
         assert!(text.contains("Routing worker disconnected"));
-        assert!(text.contains("UDP errors · +4"));
+        assert!(text.contains("UDP · Stale reply · +2"));
         assert!(text.ends_with("Routing disabled"));
         assert_eq!((app.usage.active_tcp, app.usage.active_udp), (0, 0));
     }

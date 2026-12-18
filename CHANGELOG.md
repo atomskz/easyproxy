@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.2] - 2026-12-18
+
+### Upgrade from 0.2.1
+
+- Stop routing, choose **Exit** from the tray menu and extract the entire ZIP into a new folder. Open `bin\easyproxy-gui.exe`. Existing settings and saved logins carry over.
+- If you use the optional Windows service, select **Settings → Windows service → Update** and wait for **Running**. The desktop app and service use IPC version 14 for the new session statistics.
+
+### Added
+
+- Open **Details → Statistics** to review TCP tunnel attempts, UDP sessions, packet counts, error causes and owner lookup results. **Copy report** includes totals and up to 48 hours of session activity. It omits application names, process IDs, addresses, paths, credentials and packet contents.
+- See TCP idle timeouts per app in the desktop window. The event log now shows individual reasons for routing failures and unresolved owners.
+
+### Changed
+
+- The desktop app lists TCP idle timeouts separately from routing errors. They remain visible in the event log and session report. Proxy connection failures, opening timeouts and capacity rejections still count as routing errors.
+- Routing rules, owner checks, limits and timers are unchanged. The warning about possible direct traffic remains visible when an owner cannot be identified during routing.
+
+### Tests
+
+- Added regression coverage for live rule changes, UDP socket reuse, stale TCP requests, idle timeout accounting, report privacy and both interface languages.
+
 ## [0.2.1] - 2026-12-18
 
 You can turn an app's rule off and back on in the same session. Apps that reconnect automatically can resume using the proxy without a restart.

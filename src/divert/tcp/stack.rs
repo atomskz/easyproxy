@@ -1,5 +1,6 @@
 //! One isolated IP endpoint per selected connection. No listening OS socket.
 use super::{Flow, parse};
+use crate::divert::diagnostics::Cause;
 use crate::divert::tasks::Receiver;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -162,7 +163,12 @@ impl Stack {
                 || (matches!(tcp.state(), State::Listen | State::SynReceived)
                     && last.elapsed() > Duration::from_secs(12))
             {
-                return Err(io::Error::new(ErrorKind::TimedOut, "TCP relay idle"));
+                let cause = if matches!(tcp.state(), State::Listen | State::SynReceived) {
+                    Cause::OpeningTimeout
+                } else {
+                    Cause::Idle
+                };
+                return Err(cause.tag(io::Error::new(ErrorKind::TimedOut, "TCP relay idle")));
             }
             let mut progress = false;
             if tcp.can_recv() {

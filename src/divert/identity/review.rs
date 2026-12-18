@@ -100,3 +100,7 @@ fn no_live_socket(flow: Flow) -> io::Result<bool> {
     )?;
     Ok(sent.is_empty() && open.is_empty())
 }
+
+#[cfg(test)]
+#[path = "review/syn/tests.rs"]
+mod tests;

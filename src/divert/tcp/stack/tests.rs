@@ -129,6 +129,66 @@ fn transfer(mode: Mode, flow: Flow) -> io::Result<()> {
 }
 
 #[test]
+fn rejecting_direct_activity_closes_the_local_socket_for_both_ip_families() -> io::Result<()> {
+    for (local, remote) in [
+        ("192.0.2.1:31000", "198.51.100.1:443"),
+        ("[2001:db8:1::1]:31000", "[2001:db8:2::1]:443"),
+    ] {
+        let flow = Flow {
+            local: local.parse().unwrap(),
+            remote: remote.parse().unwrap(),
+        };
+        let mut app = Stack::new(
+            Flow {
+                local: flow.remote,
+                remote: flow.local,
+            },
+            vec![],
+        );
+        app.link.pending.clear();
+        app.sockets
+            .get_mut::<Socket>(app.handle)
+            .connect(app.iface.context(), flow.remote, flow.local)
+            .unwrap();
+        let mut syn = vec![];
+        app.poll(&mut |packet| {
+            syn = packet.to_vec();
+            Ok(())
+        })?;
+        let mut peer = Stack::new(flow, syn);
+        peer.socket().listen(flow.remote).unwrap();
+        peer.poll(&mut |packet| {
+            app.link.pending.push_back(packet.to_vec());
+            Ok(())
+        })?;
+        app.poll(&mut |packet| {
+            peer.link.pending.push_back(packet.to_vec());
+            Ok(())
+        })?;
+        peer.poll(&mut |_| Ok(()))?;
+        assert_eq!(app.socket().state(), State::Established);
+        app.socket().send_slice(b"retry through proxy").unwrap();
+        let mut replies = VecDeque::new();
+        app.poll(&mut |packet| {
+            let (_, tcp) = parse(packet).unwrap();
+            assert!(tcp.ack() && !tcp.syn());
+            Stack::reject(flow, packet.to_vec(), &mut |reply| {
+                let (_, reset) = parse(reply).unwrap();
+                assert!(reset.rst());
+                assert_eq!(reset.seq_number(), tcp.ack_number());
+                replies.push_back(reply.to_vec());
+                Ok(())
+            })
+        })?;
+        assert_eq!(replies.len(), 1);
+        app.link.pending.extend(replies);
+        app.poll(&mut |_| Ok(()))?;
+        assert_eq!(app.socket().state(), State::Closed);
+    }
+    Ok(())
+}
+
+#[test]
 fn http_ipv4_half_close_and_large_binary_reply() -> io::Result<()> {
     transfer(
         Mode::Http,

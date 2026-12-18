@@ -154,3 +154,185 @@ fn correlate(history: &VecDeque<Address>, flow: Flow, at: i64, hz: i64) -> Optio
         closed_at,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connect() -> Address {
+        Address {
+            flags: CONNECT << 8,
+            protocol: 6,
+            pid: 101,
+            local: [0xc0000201, 0xffff, 0, 0],
+            remote: [0xc6336402, 0xffff, 0, 0],
+            local_port: 43000,
+            remote_port: 443,
+            timestamp: 950,
+            endpoint: 51,
+            ..Default::default()
+        }
+    }
+
+    fn find(events: &[Address]) -> Option<Evidence> {
+        let flow = Flow {
+            local: "192.0.2.1:43000".parse().unwrap(),
+            remote: "198.51.100.2:443".parse().unwrap(),
+        };
+        correlate(&VecDeque::from(events.to_vec()), flow, 1000, 1000)
+    }
+
+    #[test]
+    fn pairs_close_only_with_the_matching_endpoint() {
+        let event = connect();
+        let mut close = Address {
+            flags: CLOSE << 8,
+            timestamp: 1003,
+            ..event
+        };
+        assert_eq!(find(&[event, close]).unwrap().closed_at, Some(1003));
+        close.endpoint += 1;
+        assert!(find(&[event, close]).unwrap().closed_at.is_none());
+        assert_eq!(
+            find(&[Address {
+                local: [0; 4],
+                ..event
+            }])
+            .unwrap()
+            .pid,
+            101
+        );
+    }
+
+    #[test]
+    fn only_a_unique_ordered_pair_may_suppress_a_syn() {
+        let flow = Flow {
+            local: "192.0.2.1:43000".parse().unwrap(),
+            remote: "198.51.100.2:443".parse().unwrap(),
+        };
+        let event = connect();
+        let close = Address {
+            flags: CLOSE << 8,
+            timestamp: 1001,
+            ..event
+        };
+        let check =
+            |events: &[Address]| closed_before_decision(&events.to_vec().into(), flow, 1000, 1000);
+        assert!(check(&[event, close]).is_some());
+        assert!(check(&[event]).is_none());
+        assert!(
+            check(&[
+                event,
+                Address {
+                    timestamp: 999,
+                    ..close
+                }
+            ])
+            .is_none()
+        );
+        assert!(
+            check(&[
+                event,
+                Address {
+                    remote_port: 80,
+                    ..close
+                }
+            ])
+            .is_none()
+        );
+        assert!(
+            check(&[
+                event,
+                Address {
+                    endpoint: 123,
+                    ..close
+                }
+            ])
+            .is_none()
+        );
+        assert!(check(&[event, Address { pid: 999, ..close }]).is_none());
+        assert!(
+            check(&[
+                event,
+                close,
+                Address {
+                    timestamp: 1002,
+                    endpoint: 123,
+                    ..event
+                }
+            ])
+            .is_none()
+        );
+        assert!(
+            check(&[
+                event,
+                close,
+                Address {
+                    timestamp: 1002,
+                    local_port: 43001,
+                    ..event
+                }
+            ])
+            .is_none()
+        );
+        assert!(check(&[Address { pid: 4, ..event }, Address { pid: 4, ..close }]).is_none());
+        assert!(
+            check(&[
+                Address {
+                    endpoint: 0,
+                    ..event
+                },
+                Address {
+                    endpoint: 0,
+                    ..close
+                }
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn ignores_late_stale_ambiguous_and_unrelated_events() {
+        let event = connect();
+        assert!(find(&[event, Address { pid: 102, ..event }]).is_none());
+        assert!(
+            find(&[
+                event,
+                Address {
+                    endpoint: 52,
+                    ..event
+                }
+            ])
+            .is_none()
+        );
+        for unrelated in [
+            Address {
+                timestamp: 1001,
+                ..event
+            },
+            Address {
+                remote_port: 53,
+                ..event
+            },
+            Address {
+                local_port: 43001,
+                ..event
+            },
+            Address {
+                local: [0xc0000202, 0xffff, 0, 0],
+                ..event
+            },
+            Address {
+                remote: [0xc6336401, 0xffff, 0, 0],
+                ..event
+            },
+        ] {
+            assert!(find(&[unrelated]).is_none());
+        }
+        let flow = Flow {
+            local: "192.0.2.1:43000".parse().unwrap(),
+            remote: "198.51.100.2:443".parse().unwrap(),
+        };
+        assert!(correlate(&[event].into(), flow, 1951, 1000).is_none());
+    }
+}
