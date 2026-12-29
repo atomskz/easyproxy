@@ -4,6 +4,23 @@ pub fn translator(english: bool) -> Translate {
     if english { |_, en| en } else { |ru, _| ru }
 }
 
+pub fn install_folder_exists(dir: &std::path::Path, english: bool) -> String {
+    let tr = translator(english);
+    let title = tr(
+        "Папка для службы уже существует",
+        "The service folder already exists",
+    );
+    let steps = tr(
+        "1. В меню easyproxy в трее выберите «Выход».\n\
+         2. Переименуйте эту папку, например в easyproxy_old.\n\
+         3. Снова откройте easyproxy и нажмите «Установить».",
+        "1. Select Exit from the easyproxy tray menu.\n\
+         2. Rename this folder, for example to easyproxy_old.\n\
+         3. Reopen easyproxy and click Install.",
+    );
+    format!("{title}\n{}\n{steps}", dir.display())
+}
+
 // Map messages returned across the IPC boundary as well as local validation.
 // Keep OS codes and paths intact.
 pub fn message(text: &str, english: bool) -> String {

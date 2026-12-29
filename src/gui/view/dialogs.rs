@@ -126,6 +126,7 @@ impl Window {
             },
         );
         ui.separator();
+        let body_top = ui.cursor().top();
         if let Some(err) = &self.dialog_error {
             ui.colored_label(p.warn, err);
         }
@@ -133,7 +134,8 @@ impl Window {
             Dialog::Settings => {
                 // The modal's initial area can be shorter than the window.
                 // Use the available screen height before enabling scrolling.
-                let height = (ui.ctx().screen_rect().height() - 150.).max(250.);
+                let error_height = ui.cursor().top() - body_top;
+                let height = (ui.ctx().screen_rect().height() - 150. - error_height).max(150.);
                 ScrollArea::vertical()
                     .id_salt("settings-scroll")
                     .min_scrolled_height(height)

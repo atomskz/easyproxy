@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+
+- When an existing folder blocks Windows service installation (error 183), Settings now shows the full path and explains how to rename the folder and retry. The instructions are available in English and Russian. The installer leaves the folder and its contents untouched.
+
+### Upgrade from 0.3.0
+
+- If you use the optional Windows service, select **Settings → Windows service → Update** before routing. The service version must match the app even though both releases use IPC 15.
+
 ## [0.3.0] - 2026-12-18
 
 ### Upgrade from 0.2.2
@@ -178,6 +188,7 @@ First release of easyproxy for Windows 11 x64. Choose which applications use a l
 - Rules apply to new TCP connections and outgoing UDP packets. Existing direct TCP connections keep their route.
 - Loopback traffic, unsupported packets, and traffic whose owner cannot be identified follow the normal route.
 
+[0.3.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.3.1
 [0.3.0]: https://github.com/atomskz/easyproxy/releases/tag/v0.3.0
 [0.2.2]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.2
 [0.2.1]: https://github.com/atomskz/easyproxy/releases/tag/v0.2.1

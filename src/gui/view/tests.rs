@@ -266,6 +266,43 @@ fn text_center(output: &FullOutput, text: &str) -> Pos2 {
 }
 
 #[test]
+fn service_folder_guidance_fits_minimum_settings_window_in_both_languages() {
+    let path = std::path::Path::new(r"D:\Программы Windows\easyproxy");
+    for english in [false, true] {
+        let tr = translator(english);
+        let ctx = Context::default();
+        fonts(&ctx);
+        let mut app = Window::new(Config::default(), false);
+        app.config.prefs.english = english;
+        app.dialog = Some(Dialog::Settings);
+        app.service = Ok(easyproxy::ipc::service::State::Missing);
+        let message = crate::lang::install_folder_exists(path, english);
+        assert_eq!(message.lines().nth(1), path.to_str());
+        assert!(message.contains(tr("Переименуйте", "Rename")));
+        assert!(message.contains(tr("«Установить»", "Install")));
+        app.dialog_error = Some(message.clone());
+        let mut render = |time| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::MIN)),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| app.popup(ctx, Colors::new(false)),
+            )
+        };
+        render(0.);
+        render(0.3);
+        let output = render(0.6);
+        let popup = ctx.memory(|m| m.area_rect(Id::new("popup")).unwrap());
+        assert!(ctx.screen_rect().contains_rect(popup), "{popup:?}");
+        let hint = text_rect(&output, &message);
+        assert!(popup.shrink(16.).contains_rect(hint));
+        assert!(hint.bottom() < text_rect(&output, tr("Язык", "Language")).top());
+    }
+}
+
+#[test]
 fn service_update_button_only_requests_an_update() {
     use easyproxy::ipc::service::{Action, State as Service};
     let ctx = Context::default();

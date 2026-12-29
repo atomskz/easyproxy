@@ -29,7 +29,7 @@ mod install;
 mod registration;
 pub(super) use host::await_message;
 pub use host::dispatch;
-pub use install::{install, remove, update};
+pub use install::{conflicting_install_directory, install, remove, update};
 use registration::Registration;
 
 const NAME: *const u16 = w!("EasyProxyRouting");

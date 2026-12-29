@@ -314,18 +314,7 @@ impl Window {
                 }
                 Err(e) => {
                     self.journal.record(LogEvent::ServiceFailed);
-                    let summary = match (action, &self.service) {
-                        (Action::Update, Ok(Service::UpdateRequired)) => tr(
-                            "Не удалось обновить службу. Сохранена прежняя версия.",
-                            "Service update failed. The previous version is still installed.",
-                        ),
-                        (Action::Update, Ok(Service::Running(_))) => tr(
-                            "Служба обновлена. Не удалось удалить старые файлы.",
-                            "Service updated. Could not remove the old files.",
-                        ),
-                        _ => tr("Ошибка настройки службы", "Service setup failed"),
-                    };
-                    format!("{summary} · {e}")
+                    self.service_error(action, &e)
                 }
             };
             if matches!(self.dialog, Some(Dialog::Settings)) {
@@ -334,6 +323,28 @@ impl Window {
                 self.fail(text);
             }
         }
+    }
+
+    fn service_error(&self, action: ipc::service::Action, error: &std::io::Error) -> String {
+        use ipc::service::{Action, State as Service};
+        let tr = lang::translator(self.config.prefs.english);
+        let summary = match (action, &self.service) {
+            (Action::Install, Ok(Service::Missing))
+                if let Some(dir) = ipc::service::conflicting_install_directory(error) =>
+            {
+                return lang::install_folder_exists(&dir, self.config.prefs.english);
+            }
+            (Action::Update, Ok(Service::UpdateRequired)) => tr(
+                "Не удалось обновить службу. Сохранена прежняя версия.",
+                "Service update failed. The previous version is still installed.",
+            ),
+            (Action::Update, Ok(Service::Running(_))) => tr(
+                "Служба обновлена. Не удалось удалить старые файлы.",
+                "Service updated. Could not remove the old files.",
+            ),
+            _ => tr("Ошибка настройки службы", "Service setup failed"),
+        };
+        format!("{summary} · {error}")
     }
 
     fn poll_processes(&mut self) {

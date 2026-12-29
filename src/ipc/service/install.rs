@@ -15,6 +15,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
+        Foundation::ERROR_ALREADY_EXISTS,
         Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT},
         System::{Com::CoTaskMemFree, Services::*},
         UI::Shell::{FOLDERID_ProgramFilesX64, SHGetKnownFolderPath},
@@ -40,6 +41,19 @@ pub(super) fn root() -> io::Result<PathBuf> {
         Ok(dir.join("easyproxy"))
     }
 }
+
+// The elevated installer returns only a Windows error code. Confirm the
+// destination is still an ordinary directory before suggesting a rename.
+pub fn conflicting_install_directory(error: &io::Error) -> Option<PathBuf> {
+    root().ok().filter(|dir| directory_conflict(dir, error))
+}
+
+fn directory_conflict(dir: &Path, error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32)
+        && fs::symlink_metadata(dir)
+            .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
 fn put(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create_new(dest)?;
     f.write_all(bytes)?;
@@ -296,6 +310,22 @@ pub fn remove() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_conflict_requires_an_existing_folder_and_the_matching_error() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("easyproxy-conflict-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let error = create_directory(&dir).unwrap_err();
+        assert!(directory_conflict(&dir, &error));
+        assert!(!directory_conflict(
+            &dir,
+            &io::ErrorKind::PermissionDenied.into()
+        ));
+        assert!(!directory_conflict(&env::current_exe()?, &error));
+        fs::remove_dir(&dir)?;
+        assert!(!directory_conflict(&dir, &error));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the verified WinDivert package from scripts/prepare.ps1"]

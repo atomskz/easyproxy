@@ -38,10 +38,10 @@ Watch the counters next to `Discord.exe` to confirm that data is flowing through
 
 ### Verify the download
 
-For [easyproxy 0.3.0](https://github.com/atomskz/easyproxy/releases/tag/v0.3.0), save the [Windows x64 ZIP](https://github.com/atomskz/easyproxy/releases/download/v0.3.0/easyproxy-0.3.0-windows-x64.zip) and its [SHA-256 file](https://github.com/atomskz/easyproxy/releases/download/v0.3.0/easyproxy-0.3.0-windows-x64.zip.sha256) in the same folder. Open PowerShell in that folder and run the following before extracting the archive.
+For [easyproxy 0.3.1](https://github.com/atomskz/easyproxy/releases/tag/v0.3.1), save the [Windows x64 ZIP](https://github.com/atomskz/easyproxy/releases/download/v0.3.1/easyproxy-0.3.1-windows-x64.zip) and its [SHA-256 file](https://github.com/atomskz/easyproxy/releases/download/v0.3.1/easyproxy-0.3.1-windows-x64.zip.sha256) in the same folder. Open PowerShell in that folder and run the following before extracting the archive.
 
 ```powershell
-$zip = 'easyproxy-0.3.0-windows-x64.zip'
+$zip = 'easyproxy-0.3.1-windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
 (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
 ```
@@ -189,13 +189,13 @@ For **automatic routing** without a UAC prompt at every sign-in, install the opt
 ## Updates and settings
 
 > [!IMPORTANT]
-> If you installed the optional Windows service with 0.2.2, update it before routing with 0.3.0. The desktop app now uses IPC 15 to send the proxy hostname and report TLS errors. The 0.2.2 service uses IPC 14.
+> If you installed the optional Windows service with an earlier release, update it before routing with 0.3.1. The service version must match the desktop app, even when upgrading from 0.3.0, which also uses IPC 15.
 
 1. [Verify the download](#verify-the-download), stop routing and choose **Exit** from the tray menu. Extract the entire archive into a new folder with `bin` and `vendor` together.
 2. Open `bin\easyproxy-gui.exe` once from the new location. If **Launch at Windows sign-in** is enabled, easyproxy updates the saved path automatically. This also applies when you move the folder without changing versions.
 3. If **Settings → Windows service** shows **Update required**, click **Update** and approve one administrator prompt. Wait for **Running**, then turn routing back on.
 
-Version 0.3.0 reads 0.2.2 profiles, including the selected type, both ports, filters and saved logins. Select **HTTPS** to configure a separate port and login. Back up the profile before switching back to an older version that cannot read HTTPS settings.
+Version 0.3.1 reads 0.3.0 and 0.2.2 profiles, including the selected type, ports, filters and saved logins. Select **HTTPS** to configure a separate port and login. Back up the profile before switching back to an older version that cannot read HTTPS settings.
 
 The update keeps the existing service owner and Windows startup type. easyproxy checks the new files before stopping the service and restores the previous version if the new one fails to start. An incompatible service prevents routing until you update it. Sign-in never triggers an administrator prompt. If the service is newer than the app, open the matching or newer desktop release.
 
